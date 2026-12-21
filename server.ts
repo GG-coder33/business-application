@@ -3,12 +3,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import express from 'express';
-import {
-  GoogleGenAI,
-  ThinkingLevel,
-  type GenerateContentParameters,
-  type GenerateContentResponse,
-} from '@google/genai';
 import type {
   AuditVerdict,
   AutopilotConfig,
@@ -27,7 +21,17 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DATA_FILE = path.join(DATA_DIR, 'leads.json');
 const AUTOPILOT_FILE = path.join(DATA_DIR, 'autopilot.json');
 
-const GMP_SOLUTION_ID = 'gmp_mcp_codeassist_v1_aistudio';
+const OVERPASS_ENDPOINTS = [
+  'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+  'https://overpass-api.de/api/interpreter',
+  'https://overpass.private.coffee/api/interpreter',
+  'https://overpass.kumi.systems/api/interpreter',
+];
+const NOMINATIM_URL = 'https://nominatim.openstreetmap.org/search';
+const OSM_USER_AGENT = 'LeadRadar/1.0 (local business lead research; contact: app owner)';
+const DUCKDUCKGO_HTML_URL = 'https://html.duckduckgo.com/html/';
+const DUCKDUCKGO_LITE_URL = 'https://lite.duckduckgo.com/lite/';
+const LYZEM_SEARCH_URL = 'https://lyzem.com/search';
 
 const DEFAULT_AUTOPILOT: AutopilotConfig = {
   enabled: false,
@@ -158,21 +162,20 @@ const FALLBACK_NICHES = [
   'мебельные мастерские',
 ];
 
-function getMapsApiKey(): string {
-  return process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY || '';
+interface LlmConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
 }
 
-function getGeminiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
-      },
-    },
-  });
+function getLlmConfig(): LlmConfig | null {
+  const baseUrlRaw = process.env.OPENAI_BASE_URL?.trim();
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  const model = process.env.OPENAI_MODEL?.trim();
+  if (!model) return null;
+  if (!apiKey && !baseUrlRaw) return null;
+  const baseUrl = (baseUrlRaw || 'https://api.openai.com/v1').replace(/\/+$/, '');
+  return { baseUrl, apiKey: apiKey || '', model };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -187,104 +190,6 @@ function extractRawErrorMessage(err: unknown): string {
   } catch {
     return 'Unknown error';
   }
-}
-
-function isGeminiQuotaError(err: unknown): boolean {
-  const msg = extractRawErrorMessage(err);
-  const status = (err as { status?: unknown; code?: unknown })?.status ??
-    (err as { code?: unknown })?.code;
-  return (
-    status === 429 ||
-    msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    /exceeded your current quota|rate[- ]?limit/i.test(msg)
-  );
-}
-
-function isGeminiAuthError(err: unknown): boolean {
-  const msg = extractRawErrorMessage(err);
-  const status = (err as { status?: unknown; code?: unknown })?.status ??
-    (err as { code?: unknown })?.code;
-  return (
-    status === 403 ||
-    msg.includes('PERMISSION_DENIED') ||
-    msg.includes('API_KEY_INVALID') ||
-    /api key not valid/i.test(msg)
-  );
-}
-
-function isGeminiTransientError(err: unknown): boolean {
-  const msg = extractRawErrorMessage(err);
-  const status = (err as { status?: unknown; code?: unknown })?.status ??
-    (err as { code?: unknown })?.code;
-  return (
-    status === 500 ||
-    status === 502 ||
-    status === 503 ||
-    status === 504 ||
-    /\b(500|502|503|504)\b/.test(msg) ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('DEADLINE_EXCEEDED') ||
-    /high demand|overloaded|temporarily unavailable|try again later|timed out|fetch failed|ECONNRESET|ETIMEDOUT/i.test(
-      msg
-    )
-  );
-}
-
-function isRetryableGeminiError(err: unknown): boolean {
-  return isGeminiQuotaError(err) || isGeminiTransientError(err);
-}
-
-function getGeminiErrorStatus(err: unknown): number {
-  if (isGeminiQuotaError(err)) return 429;
-  if (isGeminiAuthError(err)) return 403;
-  if (isGeminiTransientError(err)) return 503;
-  return 500;
-}
-
-function parseGeminiJsonError(raw: string): { code?: number; status?: string; message?: string } | null {
-  const start = raw.indexOf('{');
-  if (start === -1) return null;
-  try {
-    const parsed = JSON.parse(raw.slice(start)) as {
-      error?: { code?: number; status?: string; message?: string };
-    };
-    if (parsed && parsed.error) return parsed.error;
-  } catch {
-    // ignore parse failure
-  }
-  return null;
-}
-
-function formatGeminiError(err: unknown): string {
-  const raw = extractRawErrorMessage(err).trim();
-  const parsed = parseGeminiJsonError(raw);
-  const summary = parsed?.message
-    ? `${parsed.code ?? ''} ${parsed.status ?? ''}: ${parsed.message.slice(0, 180)}`.trim()
-    : raw.slice(0, 200);
-
-  if (isGeminiQuotaError(err)) {
-    console.warn(`[Gemini API] 429 rate-limit: ${summary}`);
-    return 'Превышен лимит запросов к Gemini API (429 RESOURCE_EXHAUSTED). Подождите 30–60 секунд и повторите сканирование либо выберите API-ключ с биллингом в Settings > Secrets.';
-  }
-  if (isGeminiAuthError(err)) {
-    console.error(`[Gemini API] auth error: ${summary}`);
-    return 'Ошибка доступа к Gemini API. Проверьте GEMINI_API_KEY в панели Settings > Secrets.';
-  }
-  if (isGeminiTransientError(err)) {
-    console.warn(`[Gemini API] transient 503/timeout: ${summary}`);
-    return 'Сервер ИИ сейчас перегружен (503 UNAVAILABLE). Повторите попытку через 10–20 секунд.';
-  }
-
-  console.error('[Gemini API] unexpected error:', summary);
-  if (parsed?.message) {
-    const codeTag = parsed.code ? ` (${parsed.code}${parsed.status ? ` ${parsed.status}` : ''})` : '';
-    return `Ошибка Gemini API${codeTag}: ${parsed.message.slice(0, 220)}`;
-  }
-  if (!raw || raw.startsWith('{')) {
-    return 'Не удалось выполнить запрос к Gemini API. Попробуйте повторить через несколько секунд.';
-  }
-  return raw.slice(0, 260);
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -305,117 +210,43 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   });
 }
 
-async function generateWithRetry(
-  ai: GoogleGenAI,
-  params: {
-    contents: GenerateContentParameters['contents'];
-    tools?: Array<Record<string, unknown>>;
-    responseMimeType?: string;
-    preferLite?: boolean;
-    allowNoToolsFallback?: boolean;
-  }
-): Promise<GenerateContentResponse> {
-  const hasMapsTool = Boolean(params.tools?.some((t) => 'googleMaps' in t));
-  const hasSearchTool = Boolean(params.tools?.some((t) => 'googleSearch' in t));
-  const hasUrlContext = Boolean(params.tools?.some((t) => 'urlContext' in t));
-  const allowNoToolsFallback =
-    params.allowNoToolsFallback ?? (!hasMapsTool && (hasSearchTool || hasUrlContext));
-
-  const buildConfig = (
-    model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite',
-    tools?: Array<Record<string, unknown>>
-  ): GenerateContentParameters['config'] => {
-    const config: Record<string, unknown> = {
-      thinkingConfig: {
-        thinkingLevel:
-          model === 'gemini-3.1-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+async function callLlmChat(
+  llm: LlmConfig,
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>,
+  timeoutMs = 45000
+): Promise<string> {
+  const res = await withTimeout(
+    fetch(`${llm.baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(llm.apiKey ? { Authorization: `Bearer ${llm.apiKey}` } : {}),
       },
-    };
-    if (tools && tools.length > 0) {
-      config.tools = tools;
-    }
-    if (params.responseMimeType && !tools?.some((t) => 'googleMaps' in t)) {
-      config.responseMimeType = params.responseMimeType;
-    }
-    return config as GenerateContentParameters['config'];
-  };
-
-  const callModel = (
-    model: 'gemini-4-hydrogen' | 'gemini-3.1-flash-lite',
-    tools?: Array<Record<string, unknown>>
-  ) =>
-    withTimeout(
-      ai.models.generateContent({
-        model,
-        contents: params.contents,
-        config: buildConfig(model, tools),
+      body: JSON.stringify({
+        model: llm.model,
+        messages,
+        temperature: 0.35,
+        stream: false,
       }),
-      22000,
-      `Gemini ${model}`
-    );
-
-  const primaryModel = params.preferLite ? 'gemini-3.1-flash-lite' : 'gemini-4-hydrogen';
-
-  let lastErr: unknown;
-  try {
-    return await callModel(primaryModel, params.tools);
-  } catch (err1) {
-    lastErr = err1;
-    const msg1 = extractRawErrorMessage(err1);
-    const isInvalidToolArg = !isGeminiAuthError(err1) && /400|INVALID_ARGUMENT|urlContext/i.test(msg1);
-    if (!isRetryableGeminiError(err1) && !isInvalidToolArg) {
-      throw err1;
-    }
-
-    // Immediate cross-model fallback from gemini-4-hydrogen to gemini-3.1-flash-lite on BOTH 503 and 429
-    if (primaryModel === 'gemini-4-hydrogen') {
-      await sleep(isGeminiQuotaError(err1) ? 700 : 500);
-      try {
-        return await callModel('gemini-3.1-flash-lite', params.tools);
-      } catch (errLite) {
-        lastErr = errLite;
-      }
-    }
-
-    // If urlContext + googleSearch failed because of urlContext 400 or googleSearch 429, try narrowing tools on flash-lite
-    if (!hasMapsTool && hasUrlContext && hasSearchTool) {
-      const liteMsg = extractRawErrorMessage(lastErr);
-      const tryTools = isGeminiQuotaError(lastErr)
-        ? [{ urlContext: {} }]
-        : /400|INVALID_ARGUMENT|urlContext/i.test(liteMsg)
-          ? [{ googleSearch: {} }]
-          : null;
-      if (tryTools) {
-        await sleep(600);
-        try {
-          return await callModel('gemini-3.1-flash-lite', tryTools);
-        } catch (errNarrow) {
-          lastErr = errNarrow;
-        }
-      }
-    }
-
-    // Drop search/url tools as a last resort when rich business metadata is already in prompt
-    if (allowNoToolsFallback && params.tools && params.tools.length > 0 && !isGeminiAuthError(lastErr)) {
-      await sleep(700);
-      try {
-        return await callModel('gemini-3.1-flash-lite', undefined);
-      } catch (errNoTools) {
-        lastErr = errNoTools;
-      }
-    }
-
-    // One final backoff retry on gemini-3.1-flash-lite if transient 503 persists
-    if (isGeminiTransientError(lastErr)) {
-      await sleep(1400);
-      return await callModel(
-        'gemini-3.1-flash-lite',
-        allowNoToolsFallback ? undefined : params.tools
-      );
-    }
-
-    throw lastErr;
+    }),
+    timeoutMs,
+    'LLM API'
+  );
+  if (!res.ok) {
+    const body = (await res.text()).slice(0, 400);
+    throw new Error(`LLM API error (${res.status}): ${body}`);
   }
+  const data = (await res.json()) as {
+    choices?: Array<{
+      message?: { content?: string | Array<{ type?: string; text?: string }> };
+    }>;
+  };
+  const content = data.choices?.[0]?.message?.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('');
+  }
+  return '';
 }
 
 function isSafeHttpUrl(rawUrl: unknown): rawUrl is string {
@@ -519,7 +350,7 @@ async function readLeads(): Promise<BusinessLead[]> {
   await ensureDataDir();
   try {
     const raw = await fs.readFile(DATA_FILE, 'utf8');
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
     return Array.isArray(parsed) ? (parsed as BusinessLead[]) : [];
   } catch {
     return [];
@@ -539,7 +370,7 @@ async function readAutopilot(): Promise<AutopilotConfig> {
   await ensureDataDir();
   try {
     const raw = await fs.readFile(AUTOPILOT_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<AutopilotConfig>;
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, '')) as Partial<AutopilotConfig>;
     return {
       ...DEFAULT_AUTOPILOT,
       ...parsed,
@@ -602,66 +433,6 @@ function extractJsonFromText<T>(text: string, fallback: T): T {
   }
 }
 
-function extractGroundingLinks(response: unknown): GroundedLink[] {
-  const links: GroundedLink[] = [];
-  const seen = new Set<string>();
-  const r = response as {
-    candidates?: Array<{
-      groundingMetadata?: {
-        groundingChunks?: Array<{
-          web?: { uri?: string; title?: string };
-          maps?: { uri?: string; title?: string };
-        }>;
-      };
-    }>;
-  };
-  const chunks = r?.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-  for (const chunk of chunks) {
-    if (chunk.maps?.uri && isSafeHttpUrl(chunk.maps.uri) && !seen.has(chunk.maps.uri)) {
-      seen.add(chunk.maps.uri);
-      links.push({
-        title: chunk.maps.title || 'Google Карты',
-        url: chunk.maps.uri,
-        kind: 'maps',
-      });
-    }
-    if (chunk.web?.uri && isSafeHttpUrl(chunk.web.uri) && !seen.has(chunk.web.uri)) {
-      seen.add(chunk.web.uri);
-      const isTg = /t\.me|telegram\.me/i.test(chunk.web.uri);
-      links.push({
-        title: chunk.web.title || chunk.web.uri,
-        url: chunk.web.uri,
-        kind: isTg ? 'telegram' : 'web',
-      });
-    }
-  }
-  return links;
-}
-
-interface PlacesApiPlace {
-  id?: string;
-  displayName?: { text?: string; languageCode?: string };
-  formattedAddress?: string;
-  shortFormattedAddress?: string;
-  addressComponents?: Array<{
-    longText?: string;
-    shortText?: string;
-    types?: string[];
-  }>;
-  location?: { latitude?: number; longitude?: number };
-  googleMapsUri?: string;
-  websiteUri?: string;
-  internationalPhoneNumber?: string;
-  nationalPhoneNumber?: string;
-  rating?: number;
-  userRatingCount?: number;
-  primaryTypeDisplayName?: { text?: string };
-  businessStatus?: string;
-  editorialSummary?: { text?: string };
-  generativeSummary?: { overview?: { text?: string } };
-  regularOpeningHours?: { weekdayDescriptions?: string[] };
-}
-
 function matchesRegionAddressFallback(
   address: string | undefined,
   region?: AutopilotRegion
@@ -681,328 +452,924 @@ function matchesRegionAddressFallback(
   return true;
 }
 
-async function searchPlacesApi(
-  query: string,
-  pageSize: number,
-  meta?: {
-    discoveredBy: 'manual' | 'autopilot';
-    autoPickedCity?: string;
-    region?: AutopilotRegion;
-    regionCode?: string;
-    allowedCountries?: Set<string>;
-  }
-): Promise<{ leads: BusinessLead[]; rawCount: number; quotaExceeded: boolean; error?: string }> {
-  const apiKey = getMapsApiKey();
-  if (!apiKey) {
-    return { leads: [], rawCount: 0, quotaExceeded: false };
-  }
+// ---------------------------------------------------------------------------
+// OpenStreetMap geocoding (Nominatim) + POI search (Overpass API)
+// ---------------------------------------------------------------------------
 
-  const fieldMask = [
-    'places.id',
-    'places.displayName',
-    'places.formattedAddress',
-    'places.shortFormattedAddress',
-    'places.addressComponents',
-    'places.location',
-    'places.googleMapsUri',
-    'places.websiteUri',
-    'places.internationalPhoneNumber',
-    'places.nationalPhoneNumber',
-    'places.rating',
-    'places.userRatingCount',
-    'places.primaryTypeDisplayName',
-    'places.businessStatus',
-    'places.editorialSummary',
-    'places.generativeSummary',
-    'places.regularOpeningHours.weekdayDescriptions',
-  ].join(',');
-
-  const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Goog-Api-Key': apiKey,
-      'X-Goog-FieldMask': fieldMask,
-      'X-Goog-Maps-Solution-ID': GMP_SOLUTION_ID,
-    },
-    body: JSON.stringify({
-      textQuery: query,
-      pageSize: Math.min(Math.max(pageSize, 1), 15),
-      languageCode: 'ru',
-      ...(meta?.regionCode ? { regionCode: meta.regionCode } : {}),
-    }),
-  });
-
-  if (!res.ok) {
-    const errBody = await res.text();
-    const isQuota =
-      res.status === 429 ||
-      errBody.includes('RESOURCE_EXHAUSTED') ||
-      errBody.includes('Quota');
-    return {
-      leads: [],
-      rawCount: 0,
-      quotaExceeded: isQuota,
-      error: `Places API error (${res.status})`,
-    };
-  }
-
-  const data = (await res.json()) as { places?: PlacesApiPlace[] };
-  const places = Array.isArray(data.places) ? data.places : [];
-  const now = new Date().toISOString();
-
-  const filteredPlaces = places.filter((place) => {
-    const countryComp = place.addressComponents?.find((c) => c.types?.includes('country'));
-    const countryCode = countryComp?.shortText?.toUpperCase();
-    if (meta?.allowedCountries) {
-      if (countryCode && !meta.allowedCountries.has(countryCode)) {
-        return false;
-      }
-      if (!matchesRegionAddressFallback(place.formattedAddress, meta.region)) {
-        return false;
-      }
-    }
-    return true;
-  });
-
-  const leads: BusinessLead[] = filteredPlaces.map((place) => {
-    const name = place.displayName?.text || 'Без названия';
-    const category = place.primaryTypeDisplayName?.text || 'Локальный бизнес';
-    const summaryText =
-      place.generativeSummary?.overview?.text ||
-      place.editorialSummary?.text ||
-      `${category} по адресу ${place.shortFormattedAddress || place.formattedAddress || 'уточняется'}.`;
-    const websiteUrl = isSafeHttpUrl(place.websiteUri) ? place.websiteUri : undefined;
-    const googleMapsUrl = isSafeHttpUrl(place.googleMapsUri) ? place.googleMapsUri : undefined;
-    const countryComp = place.addressComponents?.find((c) => c.types?.includes('country'));
-    const countryCode = countryComp?.shortText?.toUpperCase();
-    const countryName = countryComp?.longText;
-
-    const tgFromWebsite =
-      websiteUrl && /t\.me|telegram\.me/i.test(websiteUrl)
-        ? normalizeTelegram(websiteUrl)
-        : {};
-
-    const sourceLinks: GroundedLink[] = [];
-    if (googleMapsUrl) {
-      sourceLinks.push({ title: `${name} на Google Картах`, url: googleMapsUrl, kind: 'maps' });
-    }
-    if (websiteUrl) {
-      sourceLinks.push({
-        title: tgFromWebsite.telegramUrl ? 'Telegram-канал / профиль' : 'Официальный сайт',
-        url: websiteUrl,
-        kind: tgFromWebsite.telegramUrl ? 'telegram' : 'web',
-      });
-    }
-
-    return {
-      id: createLeadId(),
-      name,
-      category,
-      query,
-      origin: 'maps',
-      discoveredBy: meta?.discoveredBy ?? 'manual',
-      autoPickedCity: meta?.autoPickedCity,
-      region: meta?.region,
-      countryCode,
-      countryName,
-      placeId: place.id,
-      address: place.formattedAddress || place.shortFormattedAddress,
-      lat: place.location?.latitude,
-      lng: place.location?.longitude,
-      rating: place.rating,
-      userRatingCount: place.userRatingCount,
-      businessStatus: place.businessStatus,
-      phone: place.internationalPhoneNumber || place.nationalPhoneNumber,
-      websiteUrl,
-      googleMapsUrl,
-      telegramHandle: tgFromWebsite.telegramHandle,
-      telegramUrl: tgFromWebsite.telegramUrl,
-      socialLinks: [],
-      description: summaryText,
-      openingHours: place.regularOpeningHours?.weekdayDescriptions,
-      sourceLinks,
-      enriched: Boolean(tgFromWebsite.telegramUrl),
-      createdAt: now,
-    };
-  });
-
-  return { leads, rawCount: places.length, quotaExceeded: false };
+interface GeoPlace {
+  displayName: string;
+  lat: number;
+  lon: number;
+  /** Nominatim order: [south, north, west, east] */
+  boundingBox: [number, number, number, number];
+  countryCode?: string;
+  countryName?: string;
+  city?: string;
 }
 
-async function searchMapsViaGeminiGrounding(
-  ai: GoogleGenAI,
+const KNOWN_CITY_NAMES = Array.from(
+  new Set(Object.values(REGION_CITY_PROFILES).flat().map((c) => c.city))
+).sort((a, b) => b.length - a.length);
+
+const geocodeCache = new Map<string, GeoPlace | null>();
+let lastNominatimCallAt = 0;
+
+async function nominatimSearch(query: string, limit = 1): Promise<GeoPlace[]> {
+  const wait = Math.max(0, 1100 - (Date.now() - lastNominatimCallAt));
+  if (wait > 0) await sleep(wait);
+  lastNominatimCallAt = Date.now();
+
+  const url = `${NOMINATIM_URL}?format=jsonv2&addressdetails=1&limit=${limit}&accept-language=ru&q=${encodeURIComponent(query)}`;
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent': OSM_USER_AGENT,
+      'Accept-Language': 'ru,en;q=0.8',
+    },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) throw new Error(`Nominatim HTTP ${res.status}`);
+
+  const data = (await res.json()) as Array<{
+    display_name?: string;
+    lat?: string;
+    lon?: string;
+    boundingbox?: string[];
+    address?: {
+      country_code?: string;
+      country?: string;
+      city?: string;
+      town?: string;
+      village?: string;
+      state?: string;
+    };
+  }>;
+
+  const places: GeoPlace[] = [];
+  for (const item of data) {
+    const lat = Number(item.lat);
+    const lon = Number(item.lon);
+    const bb = item.boundingbox?.map(Number);
+    if (
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lon) ||
+      !bb ||
+      bb.length !== 4 ||
+      bb.some((n) => !Number.isFinite(n))
+    ) {
+      continue;
+    }
+    const addr = item.address || {};
+    places.push({
+      displayName: item.display_name || query,
+      lat,
+      lon,
+      boundingBox: [bb[0], bb[1], bb[2], bb[3]] as [number, number, number, number],
+      countryCode: addr.country_code?.toUpperCase(),
+      countryName: addr.country,
+      city: addr.city || addr.town || addr.village || addr.state,
+    });
+  }
+  return places;
+}
+
+async function geocodeQuery(
   query: string,
-  meta?: {
-    discoveredBy: 'manual' | 'autopilot';
-    autoPickedCity?: string;
-    region?: AutopilotRegion;
-    countryHint?: string;
-  }
-): Promise<BusinessLead[]> {
-  const regionScope =
-    meta?.countryHint
-      ? ` Строго ищи компании, находящиеся ТОЛЬКО в стране ${meta.countryHint} (город ${meta.autoPickedCity || ''}). Компании из других стран не включай.`
-      : meta?.region === 'cis'
-        ? ' Строго ищи компании ТОЛЬКО в странах СНГ (Россия, Казахстан, Армения, Таджикистан, Узбекистан, Беларусь, Кыргызстан, Азербайджан, Молдова). Не включай Турцию, Грузию или страны ЕС.'
-        : '';
-
-  const response = await generateWithRetry(ai, {
-    contents: `Найди реальные бизнесы по запросу "${query}" на Google Картах.${regionScope} Перечисли найденные компании: название, категория, точный адрес, описание услуг, сайт (если есть). Ответь структурированным списком на русском языке.`,
-    tools: [{ googleMaps: {} }],
-  });
-
-  const groundingLinks = extractGroundingLinks(response);
-  const mapsLinks = groundingLinks.filter((l) => l.kind === 'maps');
-  const now = new Date().toISOString();
-
-  if (mapsLinks.length === 0) {
-    return [];
+  cityHint?: string
+): Promise<{ geo: GeoPlace | null; matchedCity?: string; error?: string }> {
+  const cacheKey = `q:${(cityHint?.trim() || query).toLowerCase()}`;
+  if (geocodeCache.has(cacheKey)) {
+    return { geo: geocodeCache.get(cacheKey) || null, matchedCity: cityHint };
   }
 
-  const structured = await generateWithRetry(ai, {
-    contents: `Преобразуй этот список компаний в JSON-массив объектов со свойствами: name, category, address, description, websiteUrl.\n\nТекст:\n${response.text ?? ''}\n\nСсылки из Google Карт:\n${mapsLinks.map((l) => `${l.title}: ${l.url}`).join('\n')}`,
-    responseMimeType: 'application/json',
-    preferLite: true,
+  const trimmedQuery = query.trim();
+  const candidates: string[] = [];
+  if (cityHint?.trim()) candidates.push(cityHint.trim());
+  const lowerQuery = trimmedQuery.toLowerCase();
+  const knownCity = KNOWN_CITY_NAMES.find((c) => lowerQuery.includes(c.toLowerCase()));
+  if (knownCity) candidates.push(knownCity);
+
+  const words = trimmedQuery.split(/[\s,]+/).filter(Boolean);
+  const stopWords = new Set([
+    'в', 'во', 'на', 'по', 'для', 'и', 'или', 'рядом', 'возле', 'около', 'у', 'с', 'метро', 'центр', 'центре', 'город', 'городе', 'рф', 'россия',
+  ]);
+  const matchedRuleKeywords = new Set(
+    (OSM_CATEGORY_RULES.find((r) => r.keywords.some((k) => lowerQuery.includes(k)))?.keywords ?? []).flatMap((k) => k.toLowerCase().split(/\s+/))
+  );
+  const placeWords = words.filter((w) => {
+    const lw = w.toLowerCase().replace(/[^0-9a-zа-яё-]/gi, '');
+    return lw.length >= 2 && !stopWords.has(lw) && !matchedRuleKeywords.has(lw);
   });
+  if (placeWords.length >= 2) candidates.push(placeWords.join(' '));
+  if (placeWords.length >= 1) candidates.push(placeWords[placeWords.length - 1]);
+  if (words.length >= 2) candidates.push(words.slice(-2).join(' '));
+  if (words.length >= 1) candidates.push(words[words.length - 1]);
+  candidates.push(trimmedQuery);
 
-  const parsed = extractJsonFromText<
-    Array<{
-      name?: string;
-      category?: string;
-      address?: string;
-      description?: string;
-      websiteUrl?: string;
-    }>
-  >(structured.text ?? '[]', []);
+  let lastError: string | undefined;
+  for (const candidate of Array.from(new Set(candidates))) {
+    const key = `cand:${candidate.toLowerCase()}`;
+    if (geocodeCache.has(key)) {
+      const cached = geocodeCache.get(key);
+      if (cached) {
+        geocodeCache.set(cacheKey, cached);
+        return { geo: cached, matchedCity: candidate };
+      }
+      continue;
+    }
+    try {
+      const results = await nominatimSearch(candidate, 1);
+      const geo = results[0] ?? null;
+      geocodeCache.set(key, geo);
+      if (geo) {
+        geocodeCache.set(cacheKey, geo);
+        return { geo, matchedCity: candidate };
+      }
+    } catch (err) {
+      lastError = extractRawErrorMessage(err);
+    }
+  }
+  geocodeCache.set(cacheKey, null);
+  return { geo: null, error: lastError };
+}
 
-  return parsed
-    .filter((item) => matchesRegionAddressFallback(item.address, meta?.region))
-    .slice(0, 10)
-    .map((item, idx) => {
-      const matchedMap =
-        mapsLinks[idx] ||
-        mapsLinks.find((l) => item.name && l.title.toLowerCase().includes(item.name.toLowerCase()));
-      const websiteUrl = isSafeHttpUrl(item.websiteUrl) ? item.websiteUrl : undefined;
-      const googleMapsUrl = matchedMap?.url;
-      const sourceLinks: GroundedLink[] = [];
-      if (googleMapsUrl) sourceLinks.push({ title: matchedMap.title, url: googleMapsUrl, kind: 'maps' });
-      if (websiteUrl) sourceLinks.push({ title: 'Сайт компании', url: websiteUrl, kind: 'web' });
+interface OsmCategoryRule {
+  keywords: string[];
+  label: string;
+  /** Overpass tag filters, e.g. '["amenity"="dentist"]' */
+  filters: string[];
+}
 
+const OSM_CATEGORY_RULES: OsmCategoryRule[] = [
+  {
+    keywords: ['стоматолог', 'дантист', 'зубн'],
+    label: 'Стоматология',
+    filters: ['["amenity"="dentist"]', '["healthcare"="dentist"]'],
+  },
+  {
+    keywords: ['автосервис', 'авторемонт', 'автомастерск', 'детейлинг', 'шиномонтаж', 'автомойк', 'ремонт авто'],
+    label: 'Автосервис',
+    filters: [
+      '["shop"="car_repair"]',
+      '["shop"="car_wash"]',
+      '["amenity"="car_wash"]',
+      '["shop"="tyres"]',
+    ],
+  },
+  {
+    keywords: ['юрист', 'юридич', 'адвокат', 'нотариус', 'правов'],
+    label: 'Юридические услуги',
+    filters: ['["office"="lawyer"]', '["office"="notary"]'],
+  },
+  {
+    keywords: ['ремонт квартир', 'дизайн интерьер', 'отделк', 'интерьер', 'строительств', 'ремонт дом'],
+    label: 'Ремонт и дизайн интерьера',
+    filters: [
+      '["craft"="painter"]',
+      '["craft"="tiler"]',
+      '["craft"="plumber"]',
+      '["craft"="builder"]',
+      '["shop"="interior_decoration"]',
+      '["office"="architect"]',
+    ],
+  },
+  {
+    keywords: ['салон красот', 'парикмахер', 'барбер', 'маникюр', 'ресниц', 'косметолог', 'спа-салон', 'спа центр'],
+    label: 'Салоны красоты',
+    filters: ['["shop"="beauty"]', '["shop"="hairdresser"]', '["leisure"="spa"]'],
+  },
+  {
+    keywords: ['ветеринар', 'ветклиник'],
+    label: 'Ветеринарные клиники',
+    filters: ['["amenity"="veterinary"]'],
+  },
+  {
+    keywords: ['медицин', 'клиник', 'поликлиник', 'больниц', 'врач', 'диагност'],
+    label: 'Медицинские центры',
+    filters: [
+      '["amenity"="clinic"]',
+      '["amenity"="hospital"]',
+      '["amenity"="doctors"]',
+      '["healthcare"="clinic"]',
+    ],
+  },
+  {
+    keywords: ['мебел', 'столярн', 'плотник'],
+    label: 'Мебель и мастерские',
+    filters: ['["shop"="furniture"]', '["craft"="carpenter"]', '["craft"="joiner"]'],
+  },
+  {
+    keywords: ['фотостуди', 'фотограф'],
+    label: 'Фотоуслуги',
+    filters: ['["shop"="photo"]', '["craft"="photographer"]', '["studio"="photo"]'],
+  },
+  {
+    keywords: ['цвет', 'флорист', 'букет'],
+    label: 'Цветы',
+    filters: ['["shop"="florist"]'],
+  },
+  {
+    keywords: ['типограф', 'полиграф', 'печат'],
+    label: 'Полиграфия',
+    filters: ['["shop"="printer"]', '["craft"="printer"]'],
+  },
+  {
+    keywords: ['риэлтор', 'недвижим', 'агентство недвижимости'],
+    label: 'Недвижимость',
+    filters: ['["office"="estate_agent"]'],
+  },
+  {
+    keywords: ['страхов', 'бухгалтер', 'аудит', 'налог', 'финанс'],
+    label: 'Финансовые и бухгалтерские услуги',
+    filters: [
+      '["office"="accountant"]',
+      '["office"="insurance"]',
+      '["office"="financial"]',
+    ],
+  },
+  {
+    keywords: ['школ', 'репетитор', 'образован', 'курс', 'обучен', 'автошкол', 'языков'],
+    label: 'Образование',
+    filters: [
+      '["amenity"="school"]',
+      '["amenity"="language_school"]',
+      '["amenity"="driving_school"]',
+      '["amenity"="music_school"]',
+    ],
+  },
+  {
+    keywords: ['кафе', 'кофейн', 'ресторан', 'пекарн', 'пицц', 'суши', 'столов'],
+    label: 'Кафе и рестораны',
+    filters: [
+      '["amenity"="cafe"]',
+      '["amenity"="restaurant"]',
+      '["amenity"="bar"]',
+      '["amenity"="fast_food"]',
+      '["shop"="bakery"]',
+    ],
+  },
+  {
+    keywords: ['фитнес', 'спортзал', 'тренажер', 'йог', 'бассейн'],
+    label: 'Фитнес и спорт',
+    filters: [
+      '["leisure"="fitness_centre"]',
+      '["leisure"="sports_centre"]',
+      '["leisure"="swimming_pool"]',
+    ],
+  },
+  {
+    keywords: ['гостиниц', 'отель', 'хостел', 'база отдыха'],
+    label: 'Гостиницы',
+    filters: ['["tourism"="hotel"]', '["tourism"="guest_house"]', '["tourism"="hostel"]'],
+  },
+  {
+    keywords: ['аптек', 'фарм'],
+    label: 'Аптеки',
+    filters: ['["amenity"="pharmacy"]'],
+  },
+  {
+    keywords: ['зоомагаз', 'зооуслуг', 'груминг'],
+    label: 'Зооуслуги',
+    filters: ['["shop"="pet"]', '["shop"="pet_grooming"]'],
+  },
+  {
+    keywords: ['косметик', 'парфюм'],
+    label: 'Косметика и парфюмерия',
+    filters: ['["shop"="cosmetics"]', '["shop"="perfumery"]'],
+  },
+  {
+    keywords: ['продукт', 'супермаркет', 'магазин'],
+    label: 'Магазины',
+    filters: ['["shop"="supermarket"]', '["shop"="convenience"]', '["shop"="mall"]'],
+  },
+];
+
+const OSM_TAG_CATEGORY_LABELS: Record<string, string> = {
+  'amenity=dentist': 'Стоматология',
+  'healthcare=dentist': 'Стоматология',
+  'amenity=clinic': 'Клиника',
+  'amenity=hospital': 'Больница',
+  'amenity=doctors': 'Медицинский центр',
+  'amenity=veterinary': 'Ветеринарная клиника',
+  'amenity=pharmacy': 'Аптека',
+  'amenity=school': 'Школа',
+  'amenity=language_school': 'Языковая школа',
+  'amenity=driving_school': 'Автошкола',
+  'amenity=cafe': 'Кафе',
+  'amenity=restaurant': 'Ресторан',
+  'amenity=bar': 'Бар',
+  'amenity=fast_food': 'Фастфуд',
+  'shop=car_repair': 'Автосервис',
+  'shop=car_wash': 'Автомойка',
+  'shop=tyres': 'Шиномонтаж',
+  'shop=beauty': 'Салон красоты',
+  'shop=hairdresser': 'Парикмахерская',
+  'shop=furniture': 'Мебельный салон',
+  'shop=florist': 'Цветочный магазин',
+  'shop=bakery': 'Пекарня',
+  'shop=photo': 'Фотосалон',
+  'shop=printer': 'Полиграфия',
+  'shop=pet': 'Зоомагазин',
+  'shop=cosmetics': 'Магазин косметики',
+  'shop=supermarket': 'Супермаркет',
+  'shop=convenience': 'Магазин у дома',
+  'office=lawyer': 'Юридические услуги',
+  'office=notary': 'Нотариус',
+  'office=accountant': 'Бухгалтерские услуги',
+  'office=insurance': 'Страховая компания',
+  'office=estate_agent': 'Агентство недвижимости',
+  'office=architect': 'Архитектурное бюро',
+  'craft=painter': 'Малярные работы',
+  'craft=tiler': 'Плиточные работы',
+  'craft=plumber': 'Сантехнические работы',
+  'craft=carpenter': 'Столярные работы',
+  'craft=builder': 'Строительные работы',
+  'healthcare=clinic': 'Клиника',
+  'leisure=fitness_centre': 'Фитнес-клуб',
+  'leisure=sports_centre': 'Спортивный центр',
+  'leisure=spa': 'Спа-салон',
+  'tourism=hotel': 'Отель',
+  'tourism=guest_house': 'Гостевой дом',
+};
+
+function categoryFromOsmTags(tags: Record<string, string>, fallback: string): string {
+  const keys = ['amenity', 'shop', 'office', 'craft', 'healthcare', 'leisure', 'tourism'];
+  for (const key of keys) {
+    const value = tags[key];
+    if (value && OSM_TAG_CATEGORY_LABELS[`${key}=${value}`]) {
+      return OSM_TAG_CATEGORY_LABELS[`${key}=${value}`];
+    }
+  }
+  const shop = tags.shop || tags.craft || tags.office || tags.tourism;
+  if (shop) {
+    return shop
+      .replace(/[_-]+/g, ' ')
+      .replace(/^\p{Ll}/u, (ch) => ch.toUpperCase());
+  }
+  return fallback;
+}
+
+interface OverpassElement {
+  type: 'node' | 'way' | 'relation';
+  id: number;
+  lat?: number;
+  lon?: number;
+  center?: { lat?: number; lon?: number };
+  tags?: Record<string, string>;
+}
+
+async function runOverpass(query: string): Promise<OverpassElement[]> {
+  let lastError = '';
+  const totalRounds = 3;
+  for (let round = 0; round < totalRounds; round++) {
+    for (const endpoint of OVERPASS_ENDPOINTS) {
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+            Accept: 'application/json',
+            'User-Agent': OSM_USER_AGENT,
+          },
+          body: `data=${encodeURIComponent(query)}`,
+          signal: AbortSignal.timeout(25000),
+        });
+        const bodyText = await res.text();
+        if (!res.ok) {
+          lastError = `HTTP ${res.status} (${endpoint})`;
+          if (res.status >= 500) await sleep(1200);
+          continue;
+        }
+        let data: { elements?: OverpassElement[]; remark?: string };
+        try {
+          data = JSON.parse(bodyText) as { elements?: OverpassElement[]; remark?: string };
+        } catch {
+          // Mirrors often return an HTML/XML maintenance page with HTTP 200
+          const snippet = stripHtmlTags(bodyText).slice(0, 140);
+          lastError = `${snippet || 'некорректный ответ'} (${endpoint})`;
+          continue;
+        }
+        if (!Array.isArray(data.elements)) {
+          lastError = data.remark || `Некорректный ответ Overpass (${endpoint})`;
+          continue;
+        }
+        return data.elements;
+      } catch (err) {
+        lastError = `${extractRawErrorMessage(err)} (${endpoint})`;
+      }
+    }
+    if (round < totalRounds - 1) {
+      // Public Overpass mirrors are often temporarily overloaded — back off and retry
+      await sleep(1800 + round * 1200);
+    }
+  }
+  throw new Error(lastError || 'Overpass API недоступен');
+}
+
+function normalizeWebsiteUrl(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const first = raw.split(/[;\s]+/).map((s) => s.trim()).find(Boolean);
+  if (!first) return undefined;
+  const candidate = /^https?:\/\//i.test(first)
+    ? first
+    : `https://${first.replace(/^\/+/, '')}`;
+  return isSafeHttpUrl(candidate) ? candidate : undefined;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function shuffleArray<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [copy[i], copy[j]] = [copy[j], copy[i]];
+  }
+  return copy;
+}
+
+function pickCandidateLeads(leads: BusinessLead[], pageSize: number): BusinessLead[] {
+  const limit = Math.min(Math.max(pageSize, 1), 30);
+  const shuffled = shuffleArray(leads);
+  const withSite = shuffled.filter((l) => Boolean(l.websiteUrl));
+  const withoutSite = shuffled.filter((l) => !l.websiteUrl);
+  const siteTarget = Math.min(withSite.length, Math.ceil(limit * 0.7));
+  const picked = [
+    ...withSite.slice(0, siteTarget),
+    ...withoutSite.slice(0, Math.max(0, limit - siteTarget)),
+  ];
+  if (picked.length < limit) {
+    for (const lead of withSite.slice(siteTarget)) {
+      if (picked.length >= limit) break;
+      if (!picked.includes(lead)) picked.push(lead);
+    }
+  }
+  return picked.slice(0, limit);
+}
+
+interface OsmSearchMeta {
+  discoveredBy: 'manual' | 'autopilot';
+  autoPickedCity?: string;
+  region?: AutopilotRegion;
+  regionCode?: string;
+  allowedCountries?: Set<string>;
+  cityHint?: string;
+  countryHint?: string;
+}
+
+async function searchOsmBusinesses(
+  query: string,
+  pageSize: number,
+  meta?: OsmSearchMeta
+): Promise<{ leads: BusinessLead[]; rawCount: number; error?: string }> {
+  try {
+    const { geo, matchedCity, error: geoError } = await geocodeQuery(query, meta?.cityHint);
+    if (!geo) {
       return {
+        leads: [],
+        rawCount: 0,
+        error: geoError
+          ? `Не удалось определить город через Nominatim: ${geoError}`
+          : 'Не удалось определить город в запросе. Укажите город, например: «стоматология Алматы».',
+      };
+    }
+
+    const queryLower = query.toLowerCase();
+    const rule = OSM_CATEGORY_RULES.find((r) =>
+      r.keywords.some((keyword) => queryLower.includes(keyword))
+    );
+
+    let filters: string[];
+    let fallbackLabel = 'Локальный бизнес';
+    if (rule) {
+      filters = rule.filters;
+      fallbackLabel = rule.label;
+    } else {
+      const cityWords = new Set(
+        `${matchedCity || ''} ${meta?.cityHint || ''}`.toLowerCase().split(/\s+/).filter(Boolean)
+      );
+      const keyword = query
+        .split(/[^0-9A-Za-zА-Яа-яЁё-]+/)
+        .map((w) => w.trim())
+        .filter((w) => w.length >= 4 && !cityWords.has(w.toLowerCase()))
+        .sort((a, b) => b.length - a.length)[0];
+      if (!keyword) {
+        return {
+          leads: [],
+          rawCount: 0,
+          error:
+            'Не удалось распознать нишу в запросе. Пример: «стоматология Алматы», «автосервис Варшава».',
+        };
+      }
+      filters = [`["name"~"${escapeRegExp(keyword)}",i]`];
+    }
+
+    const [south, north, west, east] = geo.boundingBox;
+    const bbox = `${south},${west},${north},${east}`;
+    const clauses = filters.map((f) => `  nwr${f}(${bbox});`).join('\n');
+    const overpassQuery = `[out:json][timeout:25];\n(\n${clauses}\n);\nout center 80;`;
+
+    const elements = await runOverpass(overpassQuery);
+    const now = new Date().toISOString();
+    const cityLabel = matchedCity || meta?.autoPickedCity || geo.city || '';
+
+    const mapped: BusinessLead[] = [];
+    for (const el of elements) {
+      const tags = el.tags || {};
+      const name = tags.name?.trim();
+      if (!name) continue;
+      if (
+        Object.keys(tags).some(
+          (key) =>
+            key.startsWith('disused:') ||
+            key.startsWith('abandoned:') ||
+            key.startsWith('was:') ||
+            key.startsWith('razed:')
+        )
+      ) {
+        continue;
+      }
+      const lat = el.type === 'node' ? el.lat : el.center?.lat;
+      const lng = el.type === 'node' ? el.lon : el.center?.lon;
+      const mapUrl = `https://www.openstreetmap.org/${el.type}/${el.id}`;
+
+      const addressParts = [
+        [tags['addr:street'], tags['addr:housenumber']].filter(Boolean).join(' '),
+        tags['addr:city'] || tags['addr:town'] || tags['addr:village'],
+        tags['addr:postcode'],
+      ].filter(Boolean);
+      const address = tags['addr:full'] || addressParts.join(', ') || cityLabel || undefined;
+
+      const websiteUrl = normalizeWebsiteUrl(
+        tags.website || tags['contact:website'] || tags.url
+      );
+      const phone =
+        tags.phone || tags['contact:phone'] || tags['contact:mobile'] || undefined;
+      const tgFromWebsite =
+        websiteUrl && /t\.me|telegram\.me/i.test(websiteUrl)
+          ? normalizeTelegram(websiteUrl)
+          : {};
+      const tgFromTags = normalizeTelegram(tags['contact:telegram'] || tags.telegram);
+      const tg = tgFromTags.telegramUrl ? tgFromTags : tgFromWebsite;
+
+      const category = categoryFromOsmTags(tags, fallbackLabel);
+      const sourceLinks: GroundedLink[] = [
+        { title: `${name} на OpenStreetMap`, url: mapUrl, kind: 'osm' },
+      ];
+      if (websiteUrl) {
+        sourceLinks.push({
+          title: tg.telegramUrl ? 'Telegram-канал / профиль' : 'Официальный сайт',
+          url: websiteUrl,
+          kind: tg.telegramUrl ? 'telegram' : 'web',
+        });
+      }
+
+      mapped.push({
         id: createLeadId(),
-        name: item.name || matchedMap?.title || 'Бизнес с карт',
-        category: item.category || 'Локальный бизнес',
+        name,
+        category,
         query,
-        origin: 'maps',
+        origin: 'osm',
         discoveredBy: meta?.discoveredBy ?? 'manual',
         autoPickedCity: meta?.autoPickedCity,
         region: meta?.region,
-        countryName: meta?.countryHint,
-        address: item.address,
+        countryCode: geo.countryCode,
+        countryName: meta?.countryHint || geo.countryName,
+        placeId: `osm:${el.type}/${el.id}`,
+        address,
+        lat: typeof lat === 'number' ? lat : undefined,
+        lng: typeof lng === 'number' ? lng : undefined,
+        phone,
         websiteUrl,
-        googleMapsUrl,
+        mapUrl,
+        telegramHandle: tg.telegramHandle,
+        telegramUrl: tg.telegramUrl,
         socialLinks: [],
-        description: item.description || 'Найден через Google Карты.',
+        description: `${name} — ${category}${address ? `, ${address}` : ''}. Данные OpenStreetMap.`,
+        openingHours: tags.opening_hours ? [tags.opening_hours] : undefined,
         sourceLinks,
-        enriched: false,
+        enriched: Boolean(tg.telegramUrl),
         createdAt: now,
-      };
-    });
+      });
+    }
+
+    const rawCount = mapped.length;
+    let filtered = mapped;
+    if (meta?.allowedCountries) {
+      if (geo.countryCode && !meta.allowedCountries.has(geo.countryCode)) {
+        filtered = [];
+      } else {
+        filtered = filtered.filter((lead) =>
+          matchesRegionAddressFallback(lead.address, meta.region)
+        );
+      }
+    }
+
+    return { leads: pickCandidateLeads(filtered, pageSize), rawCount };
+  } catch (err) {
+    return {
+      leads: [],
+      rawCount: 0,
+      error: `Ошибка поиска по OpenStreetMap: ${extractRawErrorMessage(err)}`,
+    };
+  }
 }
 
-async function searchTelegramViaGemini(
-  ai: GoogleGenAI,
+// ---------------------------------------------------------------------------
+// DuckDuckGo web search (no API key) for Telegram channels / web pages
+// ---------------------------------------------------------------------------
+
+interface WebSearchResult {
+  title: string;
+  url: string;
+  snippet: string;
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#x27;|&#39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_, code: string) => String.fromCharCode(Number(code)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, code: string) => String.fromCharCode(parseInt(code, 16)));
+}
+
+function stripHtmlTags(input: string): string {
+  return decodeHtmlEntities(input.replace(/<[^>]+>/g, ' '))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function getHtmlAttr(attrStr: string, name: string): string | undefined {
+  const re = new RegExp(`${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = attrStr.match(re);
+  return m ? m[1] ?? m[2] : undefined;
+}
+
+function unwrapDuckDuckGoUrl(rawHref: string): string | null {
+  try {
+    let href = decodeHtmlEntities(rawHref.trim());
+    if (href.startsWith('//')) href = `https:${href}`;
+    if (href.startsWith('/')) href = `https://duckduckgo.com${href}`;
+    const parsed = new URL(href);
+    if (/(^|\.)duckduckgo\.com$/i.test(parsed.hostname)) {
+      const uddg = parsed.searchParams.get('uddg');
+      if (uddg) return isSafeHttpUrl(uddg) ? uddg : null;
+    }
+    return isSafeHttpUrl(parsed.toString()) ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseDuckDuckGoHtml(html: string, maxResults: number): WebSearchResult[] {
+  const links: Array<{ url: string; title: string }> = [];
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = anchorRe.exec(html)) && links.length < maxResults * 3) {
+    const attrs = m[1];
+    const cls = getHtmlAttr(attrs, 'class') || '';
+    if (!/result__a|result-link/.test(cls)) continue;
+    const href = getHtmlAttr(attrs, 'href');
+    if (!href) continue;
+    const url = unwrapDuckDuckGoUrl(href);
+    const title = stripHtmlTags(m[2]);
+    if (url && title) links.push({ url, title });
+  }
+
+  const snippets: string[] = [];
+  const snippetRe = /<(a|div|span|td)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+  while ((m = snippetRe.exec(html)) && snippets.length < maxResults * 3) {
+    const cls = getHtmlAttr(m[2], 'class') || '';
+    if (!/result__snippet|result-snippet/.test(cls)) continue;
+    const text = stripHtmlTags(m[3]);
+    if (text) snippets.push(text);
+  }
+
+  const seen = new Set<string>();
+  const results: WebSearchResult[] = [];
+  for (let i = 0; i < links.length && results.length < maxResults; i++) {
+    const link = links[i];
+    if (seen.has(link.url)) continue;
+    seen.add(link.url);
+    results.push({ ...link, snippet: snippets[i] || '' });
+  }
+  return results;
+}
+
+async function fetchDuckDuckGoPage(url: string): Promise<string> {
+  const res = await fetch(url, {
+    headers: {
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+    },
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`DuckDuckGo HTTP ${res.status}`);
+  return res.text();
+}
+
+async function searchDuckDuckGo(
+  query: string,
+  maxResults = 10
+): Promise<{ results: WebSearchResult[]; error?: string }> {
+  const params = new URLSearchParams({ q: query, kl: 'ru-ru' });
+  let error: string | undefined;
+
+  try {
+    const html = await fetchDuckDuckGoPage(`${DUCKDUCKGO_HTML_URL}?${params.toString()}`);
+    const parsed = parseDuckDuckGoHtml(html, maxResults);
+    if (parsed.length > 0) return { results: parsed };
+    if (/captcha|anomaly|robot/i.test(html.slice(0, 4000))) {
+      error = 'DuckDuckGo запросил проверку на робота.';
+    }
+  } catch (err) {
+    error = extractRawErrorMessage(err);
+  }
+
+  try {
+    const liteHtml = await fetchDuckDuckGoPage(`${DUCKDUCKGO_LITE_URL}?${params.toString()}`);
+    const parsedLite = parseDuckDuckGoHtml(liteHtml, maxResults);
+    if (parsedLite.length > 0) return { results: parsedLite };
+  } catch (err) {
+    error = error || extractRawErrorMessage(err);
+  }
+
+  return { results: [], error: error || 'Поиск DuckDuckGo не дал результатов.' };
+}
+
+async function searchLyzemTelegram(
+  query: string,
+  maxResults = 15
+): Promise<{ results: WebSearchResult[]; error?: string }> {
+  try {
+    const url = `${LYZEM_SEARCH_URL}?q=${encodeURIComponent(query)}`;
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'ru-RU,ru;q=0.9,en;q=0.8',
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+    if (!res.ok) return { results: [], error: `Lyzem HTTP ${res.status}` };
+    const html = await res.text();
+    const results: WebSearchResult[] = [];
+    const liRe = /<li\b[^>]*class="[^"]*search-result[^"]*"[^>]*>([\s\S]*?)<\/li>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = liRe.exec(html)) && results.length < maxResults) {
+      const block = m[1];
+      const titleMatch = block.match(
+        /<p\b[^>]*class="[^"]*search-result-title[^"]*"[^>]*>([\s\S]*?)<\/p>/i
+      );
+      if (!titleMatch) continue;
+      const anchor = titleMatch[1].match(/<a\b[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+      if (!anchor) continue;
+      const resultUrl = decodeHtmlEntities(anchor[1]).trim();
+      const title = stripHtmlTags(anchor[2]);
+      if (!resultUrl || !title) continue;
+      const descrMatch = block.match(
+        /<p\b[^>]*class="[^"]*search-result-descr[^"]*"[^>]*>([\s\S]*?)<\/p>/i
+      );
+      const snippet = descrMatch ? stripHtmlTags(descrMatch[1]) : '';
+      results.push({ title, url: resultUrl, snippet });
+    }
+    if (results.length === 0) {
+      return { results: [], error: 'Lyzem не вернул публичных Telegram-каналов.' };
+    }
+    return { results };
+  } catch (err) {
+    return { results: [], error: extractRawErrorMessage(err) };
+  }
+}
+
+async function searchTelegramViaWeb(
   query: string,
   limit: number
-): Promise<BusinessLead[]> {
-  const prompt = `Ты — исследователь B2B и локальных бизнесов. Выполни поиск в Google (через инструмент googleSearch) по публичным Telegram-каналам, Telegram-чатам, каталогам (site:t.me, tgstat, telemetr) и веб-страницам, чтобы найти РЕАЛЬНЫЕ бизнесы по запросу: "${query}".
-
-Найди до ${Math.min(Math.max(limit, 3), 10)} реально существующих бизнесов, у которых есть Telegram-канал, Telegram-бот, контакт в Telegram или активная страница/сайт.
-
-Правила:
-1. Ничего не выдумывай. Включай только те компании, которые реально нашлись в поиске.
-2. Обязательно укажи реальный Telegram (@username или ссылку https://t.me/...) и/или реальный сайт компании, если он найден.
-3. Кратко на русском языке опиши, что это за бизнес, чем занимается и в каком чате/источнике найден.
-4. Верни СТРОГО валидный JSON-массив (без лишнего текста вокруг), где у каждого объекта поля:
-- "name": название бизнеса
-- "category": сфера деятельности (коротко)
-- "address": город или район (если известно)
-- "description": понятное описание бизнеса на русском (2-3 предложения)
-- "telegramHandle": например "@example" (или null)
-- "telegramUrl": например "https://t.me/example" (или null)
-- "telegramSourceChat": откуда найдено, например "Каталог t.me / Telegram-канал" (или null)
-- "websiteUrl": ссылка на сайт или страницу компании (или null)`;
-
-  const response = await generateWithRetry(ai, {
-    contents: prompt,
-    tools: [{ googleSearch: {} }],
-    allowNoToolsFallback: false,
-  });
-
-  const groundingLinks = extractGroundingLinks(response);
-  const parsed = extractJsonFromText<
-    Array<{
-      name?: string;
-      category?: string;
-      address?: string;
-      description?: string;
-      telegramHandle?: string | null;
-      telegramUrl?: string | null;
-      telegramSourceChat?: string | null;
-      websiteUrl?: string | null;
-    }>
-  >(response.text ?? '[]', []);
-
+): Promise<{ leads: BusinessLead[]; warning?: string }> {
+  const maxResults = Math.min(Math.max(limit, 3), 10);
   const now = new Date().toISOString();
+  const [lyzemSearch, tgSearch, webSearch] = await Promise.all([
+    searchLyzemTelegram(query, maxResults * 2),
+    searchDuckDuckGo(`site:t.me ${query}`, maxResults),
+    searchDuckDuckGo(`${query} telegram`, maxResults),
+  ]);
 
-  return parsed
-    .filter((item) => item && typeof item.name === 'string' && item.name.trim().length > 0)
-    .map((item) => {
-      const tg = normalizeTelegram(item.telegramUrl || item.telegramHandle);
-      const websiteUrl = isSafeHttpUrl(item.websiteUrl) ? item.websiteUrl : undefined;
-      const sourceLinks: GroundedLink[] = [];
-      if (tg.telegramUrl) {
-        sourceLinks.push({
-          title: `Telegram ${tg.telegramHandle || ''}`.trim(),
-          url: tg.telegramUrl,
-          kind: 'telegram',
-        });
-      }
-      if (websiteUrl && websiteUrl !== tg.telegramUrl) {
-        sourceLinks.push({
-          title: 'Страница / сайт бизнеса',
-          url: websiteUrl,
-          kind: 'web',
-        });
-      }
-      for (const gl of groundingLinks.slice(0, 3)) {
-        if (!sourceLinks.some((s) => s.url === gl.url)) {
-          sourceLinks.push(gl);
-        }
-      }
+  const queryLower = query.toLowerCase();
+  const matchedRule = OSM_CATEGORY_RULES.find((rule) =>
+    rule.keywords.some((keyword) => queryLower.includes(keyword))
+  );
+  const category = matchedRule?.label || 'Бизнес из Telegram / Веба';
+  const leads: BusinessLead[] = [];
+  const seenHandles = new Set<string>();
+  const seenWebKeys = new Set<string>();
 
-      return {
+  const pushTelegramResult = (res: WebSearchResult): void => {
+    try {
+      const u = new URL(res.url);
+      if (!/(^|\.)(t\.me|telegram\.me)$/i.test(u.hostname)) return;
+      const segments = u.pathname.split('/').filter(Boolean);
+      if (segments[0] === 's') segments.shift();
+      if (segments.length === 0) return;
+      const first = segments[0];
+      const reserved = ['share', 'joinchat', 'addstickers', 'proxy', 'socks', 'iv', 'login', 'setlanguage'];
+      if (first.startsWith('+') || reserved.includes(first.toLowerCase())) return;
+      if (!/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(first)) return;
+      const handle = `@${first}`;
+      if (seenHandles.has(handle.toLowerCase())) return;
+      seenHandles.add(handle.toLowerCase());
+
+      const cleanTitle = res.title
+        .replace(/\s*[–—-]\s*Telegram.*$/i, '')
+        .replace(/^Telegram:\s*/i, '')
+        .replace(/\s*[–—-]\s*t\.me.*$/i, '')
+        .trim();
+      const tgUrl = `https://t.me/${first}`;
+      const displayName =
+        cleanTitle && cleanTitle.length >= 18 ? cleanTitle : `${cleanTitle || 'Telegram'} · ${handle}`;
+      leads.push({
         id: createLeadId(),
-        name: item.name!.trim(),
-        category: item.category?.trim() || 'Бизнес из Telegram / Веб',
+        name: displayName,
+        category,
         query,
         origin: 'telegram',
         discoveredBy: 'manual',
-        address: item.address?.trim() || undefined,
-        websiteUrl,
-        telegramHandle: tg.telegramHandle,
-        telegramUrl: tg.telegramUrl,
-        telegramSourceChat: item.telegramSourceChat?.trim() || 'Публичный поиск Telegram',
+        telegramHandle: handle,
+        telegramUrl: tgUrl,
+        telegramSourceChat: 'Каталог Telegram (Lyzem) / веб-поиск',
         socialLinks: [],
         description:
-          item.description?.trim() ||
-          'Бизнес найден через поиск по Telegram-каналам и веб-упоминаниям.',
-        sourceLinks,
+          res.snippet ||
+          `${cleanTitle || handle} — публичный Telegram-канал/профиль, найденный через каталог Lyzem.`,
+        sourceLinks: [
+          { title: `Telegram ${handle}`, url: tgUrl, kind: 'telegram' },
+          ...(res.url !== tgUrl
+            ? [{ title: 'Найденная публикация', url: res.url, kind: 'web' as const }]
+            : []),
+        ],
         enriched: false,
         createdAt: now,
-      };
-    });
+      });
+    } catch {
+      // ignore malformed URLs
+    }
+  };
+
+  for (const res of [...lyzemSearch.results, ...tgSearch.results]) {
+    if (leads.length >= maxResults) break;
+    pushTelegramResult(res);
+  }
+
+  for (const res of webSearch.results) {
+    if (leads.length >= maxResults) break;
+    const before = leads.length;
+    pushTelegramResult(res);
+    if (leads.length > before) continue;
+    if (!/telegram|телеграм/i.test(`${res.title} ${res.snippet}`)) continue;
+    try {
+      const u = new URL(res.url);
+      const key = `${u.hostname.replace(/^www\./, '').toLowerCase()}${u.pathname.replace(/\/+$/, '')}`;
+      if (seenWebKeys.has(key) || isSocialOrDirectoryOnlyUrl(res.url)) continue;
+      seenWebKeys.add(key);
+      const cleanName =
+        res.title.replace(/\s*[–—-]\s*[^–—-]{2,40}$/, '').trim() || u.hostname;
+      leads.push({
+        id: createLeadId(),
+        name: cleanName,
+        category,
+        query,
+        origin: 'telegram',
+        discoveredBy: 'manual',
+        websiteUrl: res.url,
+        telegramSourceChat: 'Веб-поиск DuckDuckGo',
+        socialLinks: [],
+        description:
+          res.snippet || `${cleanName} — страница компании, найденная через DuckDuckGo.`,
+        sourceLinks: [
+          { title: 'Сайт / страница компании', url: res.url, kind: 'web' },
+        ],
+        enriched: false,
+        createdAt: now,
+      });
+    } catch {
+      // ignore malformed URLs
+    }
+  }
+
+  let warning: string | undefined;
+  if (leads.length === 0) {
+    const errors = [lyzemSearch.error, tgSearch.error, webSearch.error].filter(Boolean);
+    warning = errors.length > 0
+      ? `Поиск в Telegram/вебе: ${errors.join('; ')}`
+      : 'Поиск в Telegram/вебе не вернул публичных каналов или страниц по этому запросу. Попробуйте другой запрос или источник OpenStreetMap.';
+  }
+  return { leads: leads.slice(0, maxResults), warning };
 }
 
 function clampScore(val: unknown, fallback: number): number {
@@ -1318,7 +1685,7 @@ async function inspectWebsiteSignals(rawUrl: string): Promise<DetailedSiteInspec
     score -= redFlags.length * 1.1;
     const modernIndex = Math.min(10, Math.max(1, Math.round(score)));
 
-    // Extract readable headings & visible text digest for Gemini
+    // Extract readable headings & visible text digest for audit enrichment
     const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1]?.replace(/\s+/g, ' ').trim();
     const metaDescription = html
       .match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i)?.[1]
@@ -1465,14 +1832,256 @@ async function preInspectCandidates(
 }
 
 /**
- * Combined AI Website & Design Auditor + Contact Enrichment.
- * Inspects live HTML/CSS/typography/widget telemetry first, then combines it
- * with Gemini evaluation so premium sites are accurately distinguished from outdated ones.
+ * Local heuristic website & design auditor.
+ * Works fully offline from the technical signals extracted by inspectWebsiteSignals.
+ */
+function buildHeuristicAudit(
+  lead: BusinessLead,
+  inspection?: DetailedSiteInspection
+): WebsiteAudit {
+  const signals = inspection?.signals;
+  const scannedAt = new Date().toISOString();
+  const hasRealWebsite =
+    isSafeHttpUrl(lead.websiteUrl) && !isSocialOrDirectoryOnlyUrl(lead.websiteUrl);
+
+  if (!hasRealWebsite) {
+    return {
+      verdict: 'no_website',
+      verdictLabel: isSafeHttpUrl(lead.websiteUrl)
+        ? 'Нет отдельного сайта (только соцсеть/справочник)'
+        : 'Нет полноценного сайта',
+      websiteScore: 1,
+      designScore: 1,
+      issues: [
+        'У бизнеса нет полноценного сайта с описанием услуг и формой заявки.',
+        'Клиенты не могут оставить заявку онлайн — часть обращений теряется.',
+      ],
+      pitchSuggestions: [
+        'Современный адаптивный лендинг с понятным оффером и быстрым первым экраном',
+        'Онлайн-запись или квиз-калькулятор с отправкой заявки в Telegram',
+        'Локальное продвижение: карточки в OpenStreetMap, 2ГИС и Яндекс Картах',
+      ],
+      salesPitch: `Здравствуйте! Посмотрел информацию о «${lead.name}» — у вас сильная ниша, но нет полноценного сайта, где клиент мог бы сразу понять услуги и оставить заявку. Могу собрать современный быстрый сайт с онлайн-записью и отправкой обращений в Telegram, чтобы заявки не терялись.`,
+      techSignals: signals,
+      scannedAt,
+    };
+  }
+
+  if (!signals || !signals.reachable) {
+    if (signals?.botProtected) {
+      return {
+        verdict: 'modern_ok',
+        verdictLabel: 'Сайт за защитой от ботов — проверьте вручную',
+        websiteScore: 7,
+        designScore: 7,
+        issues: [
+          'Автоматическая проверка упёрлась в защиту от ботов/WAF (HTTP 401/403/429).',
+          'Оцените актуальность сайта вручную в браузере.',
+        ],
+        pitchSuggestions: [
+          'Telegram-бот для записи и уведомлений клиентам',
+          'Интеграция CRM и онлайн-записи без переделки сайта',
+        ],
+        salesPitch: `Здравствуйте! Сайт «${lead.name}» закрыт защитой от автоматической проверки, поэтому предлагаю созвониться: могу оценить его вручную и показать, как усилить конверсию заявок.`,
+        techSignals: signals,
+        scannedAt,
+      };
+    }
+    return {
+      verdict: 'hot_outdated',
+      verdictLabel: 'Сайт недоступен или отвечает с ошибкой',
+      websiteScore: 2,
+      designScore: 2,
+      issues: [
+        ...(signals?.redFlags ?? []),
+        'Сайт не открывается или возвращает ошибку при запросе.',
+      ].slice(0, 5),
+      pitchSuggestions: [
+        'Срочный аудит доступности и скорости сайта',
+        'Перенос на быстрый хостинг и современная адаптивная вёрстка',
+        'Онлайн-запись или квиз с отправкой заявок в Telegram',
+      ],
+      salesPitch: `Здравствуйте! Попытался открыть сайт «${lead.name}», но он не отвечает или возвращает ошибку — клиенты в этот момент не могут оставить заявку. Могу быстро восстановить доступ и собрать современный сайт с записью через Telegram.`,
+      techSignals: signals,
+      scannedAt,
+    };
+  }
+
+  const idx = signals.modernIndex;
+  const redFlagCount = signals.redFlags.length;
+  const outdated = idx <= 5 || redFlagCount >= 2;
+
+  const fontsBonus = signals.fonts.length > 0 ? 1 : 0;
+  const featuresBonus = signals.layoutFeatures.length >= 3 ? 1 : 0;
+  let designScore = Math.min(
+    10,
+    Math.max(1, idx + fontsBonus + featuresBonus - (redFlagCount >= 2 ? 1 : 0))
+  );
+  let websiteScore = idx;
+  if (outdated) {
+    websiteScore = Math.min(5, Math.max(1, websiteScore));
+    designScore = Math.min(5, Math.max(1, designScore));
+  } else {
+    websiteScore = Math.max(6, Math.min(10, websiteScore));
+    designScore = Math.max(6, Math.min(10, designScore));
+  }
+
+  const verdict: AuditVerdict = outdated ? 'hot_outdated' : 'modern_ok';
+  const verdictLabel =
+    verdict === 'modern_ok'
+      ? websiteScore >= 8 && designScore >= 8
+        ? 'Премиальный современный сайт'
+        : 'Современный рабочий сайт'
+      : designScore <= 4 && websiteScore <= 4
+        ? 'Устаревший сайт и слабый дизайн'
+        : 'Устаревший сайт и дизайн';
+
+  const issues: string[] = [];
+  if (outdated) {
+    issues.push(...signals.redFlags);
+    if (signals.widgets.length === 0) {
+      issues.push('Не найдены удобные точки захвата заявок: онлайн-запись, формы или мессенджеры.');
+    }
+    if (issues.length === 0) {
+      issues.push('Устаревшая визуальная иерархия и слабая адаптация под мобильные устройства.');
+    }
+  } else {
+    if (signals.redFlags.length > 0) {
+      issues.push(`Точечное замечание: ${signals.redFlags[0]}`);
+    }
+    if (signals.widgets.length === 0) {
+      issues.push('Не найдены явные точки захвата заявок (онлайн-запись, формы, мессенджеры).');
+    }
+    if (issues.length === 0) {
+      issues.push('Критичных технических проблем не выявлено — точки роста лежат в автоматизации заявок и аналитике.');
+    }
+  }
+
+  const pitchSet = new Set<string>();
+  if (outdated) {
+    if (signals.redFlags.some((f) => /viewport|мобильн/i.test(f)) || !signals.hasViewportMeta) {
+      pitchSet.add('Современный адаптивный редизайн под мобильные устройства');
+    }
+    pitchSet.add('Современный адаптивный редизайн с быстрым первым экраном и понятным оффером');
+    pitchSet.add('Онлайн-запись или квиз-калькулятор с отправкой заявки в Telegram');
+    pitchSet.add('Ускорение загрузки и локальное SEO: OpenStreetMap, 2ГИС, Яндекс Карты');
+    if (signals.widgets.length === 0) {
+      pitchSet.add('Подключение CRM и уведомлений о заявках в Telegram');
+    }
+  } else {
+    pitchSet.add('Telegram-бот для мгновенной записи и напоминаний клиентам');
+    pitchSet.add('Интеграция CRM и веб-аналитики для прозрачной воронки заявок');
+    if (!signals.widgets.some((w) => /Онлайн-запись|Формы/i.test(w))) {
+      pitchSet.add('Онлайн-запись или квиз-калькулятор стоимости поверх текущего сайта');
+    } else {
+      pitchSet.add('Автоматизация обработки заявок и напоминаний о визите');
+    }
+  }
+
+  const strongBits = [
+    signals.stack.length > 0 ? signals.stack.join(', ') : '',
+    signals.fonts.length > 0 ? `кастомные шрифты (${signals.fonts.slice(0, 2).join(', ')})` : '',
+    signals.layoutFeatures.length > 0 ? signals.layoutFeatures.slice(0, 2).join(', ') : '',
+  ].filter(Boolean);
+  const weakBits = signals.redFlags.slice(0, 2).join('; ');
+
+  const salesPitch = outdated
+    ? `Здравствуйте! Посмотрел сайт «${lead.name}» — в целом ниша сильная, но сайт устарел${weakBits ? `: ${weakBits.toLowerCase()}` : ' и теряет заявки с мобильных'}. Могу собрать современный быстрый сайт с понятным оффером, онлайн-записью и отправкой заявок в Telegram.`
+    : `Здравствуйте! Посмотрел сайт «${lead.name}» — у вас аккуратный современный ресурс${strongBits.length > 0 ? ` (${strongBits.join(', ')})` : ''}. Могу помочь усилить конверсию: подключить Telegram-бота для записи, автоматизировать напоминания и связать формы с CRM.`;
+
+  return {
+    verdict,
+    verdictLabel,
+    websiteScore,
+    designScore,
+    issues: issues.slice(0, 5),
+    pitchSuggestions: Array.from(pitchSet).slice(0, 4),
+    salesPitch,
+    techSignals: signals,
+    scannedAt,
+  };
+}
+
+interface LlmAuditPayload {
+  description?: string;
+  websiteUrl?: string | null;
+  telegramHandle?: string | null;
+  telegramUrl?: string | null;
+  socialLinks?: unknown[];
+  verdict?: string;
+  verdictLabel?: string;
+  websiteScore?: number;
+  designScore?: number;
+  issues?: unknown[];
+  pitchSuggestions?: unknown[];
+  salesPitch?: string;
+}
+
+function buildAuditPrompt(lead: BusinessLead, inspection?: DetailedSiteInspection): string {
+  let signalsBlock = '';
+  if (inspection) {
+    const s = inspection.signals;
+    signalsBlock = s.botProtected
+      ? `\nОБЪЕКТИВНЫЕ СИГНАЛЫ САЙТА:\n- Доступ к прямому HTML ограничен защитой от ботов/WAF по адресу ${s.finalUrl || lead.websiteUrl}.\n- Защита от ботов НЕ означает, что сайт устарел: многие сильные бренды используют Cloudflare/WAF. Не занижай оценку только за блокировку.\n`
+      : `\nОБЪЕКТИВНЫЕ ТЕХНИЧЕСКИЕ СИГНАЛЫ САЙТА (извлечены из живого HTML/CSS):
+- Доступность: ${s.reachable ? `Да (${s.finalUrl})` : 'Нет / таймаут'}
+- HTTPS / SSL: ${s.usesHttps ? 'Да' : 'НЕТ (HTTP)'}
+- Мобильный viewport: ${s.hasViewportMeta ? 'Да' : 'НЕТ'}
+- Определённый стек: ${s.stack.length > 0 ? s.stack.join(', ') : 'Кастомная вёрстка'}
+- Кастомные веб-шрифты: ${s.fonts.length > 0 ? s.fonts.join(', ') : 'Системные / не найдены'}
+- Современные фичи вёрстки/медиа: ${s.layoutFeatures.length > 0 ? s.layoutFeatures.join(', ') : 'Не обнаружены'}
+- Виджеты/конверсия: ${s.widgets.length > 0 ? s.widgets.join(', ') : 'Не найдены'}
+- Проблемы кода/дизайна: ${s.redFlags.length > 0 ? s.redFlags.join('; ') : 'Критичных устаревших паттернов не обнаружено'}
+- Объективный технический индекс (1-10): ${s.modernIndex}/10
+- Title: ${inspection.title || '—'}
+- Заголовки H1-H3: ${inspection.headings.join(' | ') || '—'}
+- Фрагмент текста страницы:\n${inspection.textSnippet || '—'}\n`;
+  }
+
+  return `Проанализируй бизнес и его сайт. Данные получены из OpenStreetMap и прямой проверки сайта.
+
+Название: ${lead.name}
+Категория: ${lead.category}
+Адрес / город: ${lead.address || 'не указан'}
+Текущий сайт: ${lead.websiteUrl || 'не указан'}
+Ссылка на карточку OpenStreetMap: ${lead.mapUrl || 'не указана'}
+${signalsBlock}
+Правила:
+1. Опирайся только на реальные сигналы выше и данные бизнеса. НЕ выдумывай контакты, Telegram, адреса или факты.
+2. Не выдумывай «нет мобильной адаптации», «нет SSL» или «дизайн 2010-х», если сигналы прямо подтверждают обратное.
+3. Шкала вердиктов и оценок:
+   - "modern_ok" (оценки 6–10): аккуратный современный или рабочий адаптивный сайт с HTTPS, viewport, современной CSS-вёрсткой и понятным путём к заявке. Оценки 8–10 — премиальный современный сайт.
+   - "hot_outdated" (оценки 1–5): реально устаревший или слабый сайт (табличная вёрстка, старый Bootstrap 2/3, WPBakery, нет HTTPS/viewport, системные шрифты, битый/недоступный сайт).
+   - "no_website" (оценка 1/1): у бизнеса нет полноценного сайта, только соцсеть/справочник или сайта нет вообще.
+4. "issues" — 2–4 честных наблюдения (ошибки, слабые места, недостающие точки захвата заявок).
+5. "pitchSuggestions" — 3–4 конкретных предложения под нишу (редизайн, онлайн-запись, квиз, Telegram-бот, CRM, локальное SEO).
+6. "salesPitch" — 3–4 живых предложения уважительного оффера на русском, соответствующих реальному уровню сайта.
+
+Верни СТРОГО валидный JSON-объект без markdown:
+{
+  "description": "описание бизнеса на русском (2-3 предложения)",
+  "websiteUrl": "текущий https URL сайта или null",
+  "telegramHandle": "@username или null",
+  "telegramUrl": "https://t.me/... или null",
+  "socialLinks": ["https://..."],
+  "verdict": "hot_outdated" | "no_website" | "modern_ok",
+  "verdictLabel": "короткая подпись вердикта",
+  "websiteScore": число от 1 до 10,
+  "designScore": число от 1 до 10,
+  "issues": ["пункт 1", "пункт 2"],
+  "pitchSuggestions": ["идея 1", "идея 2", "идея 3"],
+  "salesPitch": "готовый текст сообщения клиенту"
+}`;
+}
+
+/**
+ * Website audit + contact enrichment.
+ * Always works locally via heuristics; if an OpenAI-compatible LLM is configured
+ * via OPENAI_BASE_URL / OPENAI_API_KEY / OPENAI_MODEL it additionally enriches the result.
  */
 async function auditAndEnrichLead(
-  ai: GoogleGenAI,
   lead: BusinessLead,
-  options?: { preferLite?: boolean; precomputedInspection?: DetailedSiteInspection }
+  options?: { precomputedInspection?: DetailedSiteInspection }
 ): Promise<BusinessLead> {
   const hasUrl = isSafeHttpUrl(lead.websiteUrl);
   const hasRealWebsite = hasUrl && !isSocialOrDirectoryOnlyUrl(lead.websiteUrl);
@@ -1483,261 +2092,197 @@ async function auditAndEnrichLead(
       ? await inspectWebsiteSignals(lead.websiteUrl)
       : undefined);
 
-  const needUrlContext = Boolean(
-    hasUrl && (!inspection || !inspection.signals.reachable || inspection.textLength < 400)
-  );
-  const tools: Array<Record<string, unknown>> = hasUrl
-    ? hasRealWebsite
-      ? inspection?.signals.botProtected
-        ? [{ googleSearch: {} }]
-        : needUrlContext
-          ? [{ urlContext: {} }]
-          : []
-      : [{ urlContext: {} }, { googleSearch: {} }]
-    : [{ googleSearch: {} }];
+  const heuristic = buildHeuristicAudit(lead, inspection);
 
-  const signalsBlock = inspection
-    ? inspection.signals.botProtected
-      ? `\nОБЪЕКТИВНЫЕ СИГНАЛЫ САЙТА:
-- Доступ к прямому HTML ограничен защитой от ботов/WAF (Cloudflare/403) по адресу ${inspection.signals.finalUrl || lead.websiteUrl}.
-- ВАЖНО: Защита от ботов (403) НЕ означает, что сайт устарел или сломан! Многие дорогие бренды, архитектурные и дизайн-студии используют Cloudflare/WAF. Проверь сайт через urlContext/googleSearch, оцени репутацию и уровень студии, и НЕ ставь заниженную оценку за сам факт блокировки.\n`
-      : `\nОБЪЕКТИВНЫЕ ТЕХНИЧЕСКИЕ И ВИЗУАЛЬНЫЕ СИГНАЛЫ САЙТА (извлечены напрямую из живого HTML/CSS):
-- Доступность: ${inspection.signals.reachable ? `Да (${inspection.signals.finalUrl})` : 'Нет / таймаут'}
-- HTTPS / SSL: ${inspection.signals.usesHttps ? 'Да' : 'НЕТ (HTTP)'}
-- Мобильный viewport: ${inspection.signals.hasViewportMeta ? 'Да' : 'НЕТ'}
-- Определённый стек: ${inspection.signals.stack.length > 0 ? inspection.signals.stack.join(', ') : 'Кастомная вёрстка'}
-- Кастомные веб-шрифты: ${inspection.signals.fonts.length > 0 ? inspection.signals.fonts.join(', ') : 'Только системные/не найдены'}
-- Современные фичи вёрстки/медиа: ${inspection.signals.layoutFeatures.length > 0 ? inspection.signals.layoutFeatures.join(', ') : 'Не обнаружены'}
-- Найденные виджеты/конверсия: ${inspection.signals.widgets.length > 0 ? inspection.signals.widgets.join(', ') : 'Не найдены'}
-- Зафиксированные проблемы кода/дизайна: ${inspection.signals.redFlags.length > 0 ? inspection.signals.redFlags.join('; ') : 'Критичных устаревших паттернов не обнаружено'}
-- Объективный технический индекс (1-10): ${inspection.signals.modernIndex}/10
-- Title: ${inspection.title || '—'}
-- Заголовки H1-H3: ${inspection.headings.join(' | ') || '—'}
-- Фрагмент текста страницы:\n${inspection.textSnippet || '—'}\n`
-    : '';
-
-  const prompt = `Ты — ведущий арт-директор, UX-аудитор и техлид веб-студии. Твоя главная задача — ТОЧНО отличать действительно премиальные и современные сайты от устаревших, шаблонных или слабых сайтов.
-
-Проанализируй бизнес и его сайт:
-Название: ${lead.name}
-Категория: ${lead.category}
-Адрес / город: ${lead.address || 'не указан'}
-Текущий сайт: ${lead.websiteUrl || 'не указан на карте'}
-Google Карты: ${lead.googleMapsUrl || 'не указан'}
-${signalsBlock}
-Строгие правила калибровки оценки (НЕ занижай хорошие сайты!):
-1. ${
-    hasRealWebsite
-      ? 'Опирайся на реальные технические/визуальные сигналы и контент страницы выше.'
-      : hasUrl
-        ? `У бизнеса указана не полноценная веб-платформа, а соцсеть/справочник (${lead.websiteUrl}). Проверь через поиск, есть ли полноценный сайт.`
-        : `Выполни поиск в googleSearch, есть ли у компании "${lead.name}" (${lead.address || ''}) официальный сайт.`
-  }
-2. ШКАЛА ВЕРДИКТОВ И ОЦЕНОК:
-   - "modern_ok" (оценки 8–10 — Премиальный / современный сайт): чистый актуальный сайт с HTTPS, адаптивом, современной CSS-вёрсткой (Grid/Flex/переменные), кастомной типографикой (Manrope, Outfit, Onest, Inter, Playfair и др.), качественными медиа (WebP/SVG/видео), современным стеком (Next.js/Webflow/Framer/Tilda Zero Block/качественный кастом) и понятным путём к заявке (формы/WhatsApp/Telegram).
-     ВАЖНО: Премиальные бренды и клиники часто сознательно делают минималистичный сайт без калькулятора цен и без Telegram-бота. НИКОГДА не ставь такому сайту "hot_outdated" и НЕ выдумывай "выглядит как шаблон 2010-х", если технические сигналы показывают современную вёрстку и шрифты!
-   - "modern_ok" (оценки 6–7 — Хороший рабочий сайт): крепкий, аккуратный, адаптивный сайт, где дизайн нормальный/современный, пусть и без сложных интерактивных фишек (может быть на аккуратном WordPress/Elementor/Tilda).
-   - "hot_outdated" (оценки 1–5 — Устаревший / слабый сайт): РЕАЛЬНО слабый, морально устаревший или кривой сайт (табличная вёрстка, старый Bootstrap 2/3, WPBakery, древний Bitrix/Joomla шаблон 2010-х, нет HTTPS, нет мобильного viewport, системные шрифты Arial/Times, перегруженная стена текста, битый/неработающий сайт, ИЛИ вместо сайта только Taplink/Instagram/2GIS).
-   - "no_website" (оценка 1/1): сайта нет вообще.
-3. ЗАПРЕТ НА ВЫДУМКИ: Не пиши «нет мобильной адаптации», «нет SSL» или «дизайн 2010-х», если сигналы выше прямо подтверждают обратное (HTTPS=Да, viewport=Да, CSS Grid, современные шрифты, high modernIndex). Указывай только реальные точки роста!
-4. Для "issues" (2–4 пункта): назови честные наблюдения (если сайт премиальный — точечные UX/конверсионные точки роста, не оскорбляя дизайн; если устаревший — реальные дефекты).
-5. Для "pitchSuggestions" (3–4 пункта): что можно предложить владельцу под их нишу (если сайт уже сильный — доработки автоматизации: CRM-запись, AI-ассистент/Telegram-бот, личный кабинет; если слабый — полноценный редизайн, структура, квиз, скорость, запись).
-6. Для "salesPitch" (3–4 живых предложения): уважительный оффер без шаблонных фраз, соответствующий реальному уровню их сайта.
-7. Найди официальный Telegram (@username / t.me/...) и соцсети компании, если реально встречаются (НЕ выдумывай).
-
-Верни СТРОГО валидный JSON-объект:
-{
-  "description": "понятное описание бизнеса на русском (2-3 предложения)",
-  "websiteUrl": "найденный или текущий https URL сайта (или null)",
-  "telegramHandle": "@username или null",
-  "telegramUrl": "https://t.me/... или null",
-  "socialLinks": ["https://..."],
-  "verdict": "hot_outdated" | "no_website" | "modern_ok",
-  "verdictLabel": "например: Премиальный современный сайт / Современный рабочий сайт / Устаревший сайт и дизайн / Слабый шаблонный сайт / Нет сайта",
-  "websiteScore": число от 1 до 10,
-  "designScore": число от 1 до 10,
-  "issues": ["пункт 1", "пункт 2"],
-  "pitchSuggestions": ["идея 1", "идея 2", "идея 3"],
-  "salesPitch": "готовый текст сообщения клиенту"
-}`;
-
-  const response = await generateWithRetry(ai, {
-    contents: prompt,
-    ...(tools.length > 0 ? { tools } : {}),
-    preferLite: options?.preferLite,
-    allowNoToolsFallback: true,
-  });
-
-  const groundingLinks = extractGroundingLinks(response);
-  const parsed = extractJsonFromText<{
-    description?: string;
-    websiteUrl?: string | null;
-    telegramHandle?: string | null;
-    telegramUrl?: string | null;
-    socialLinks?: unknown[];
-    verdict?: string;
-    verdictLabel?: string;
-    websiteScore?: number;
-    designScore?: number;
-    issues?: unknown[];
-    pitchSuggestions?: unknown[];
-    salesPitch?: string;
-  }>(response.text ?? '{}', {});
-
-  const resolvedWebsiteUrl = isSafeHttpUrl(parsed.websiteUrl)
-    ? parsed.websiteUrl
-    : inspection?.signals.finalUrl || lead.websiteUrl;
-
-  const hasWebsiteNow = isSafeHttpUrl(resolvedWebsiteUrl) && !isSocialOrDirectoryOnlyUrl(resolvedWebsiteUrl);
-
-  let verdict: AuditVerdict = 'hot_outdated';
-  if (parsed.verdict === 'modern_ok' || parsed.verdict === 'no_website' || parsed.verdict === 'hot_outdated') {
-    verdict = parsed.verdict;
-  } else if (!hasWebsiteNow && !hasRealWebsite) {
-    verdict = 'no_website';
+  const llm = getLlmConfig();
+  let parsed: LlmAuditPayload | null = null;
+  if (llm) {
+    try {
+      const raw = await callLlmChat(llm, [
+        {
+          role: 'system',
+          content:
+            'Ты — ведущий арт-директор, UX-аудитор и техлид веб-студии. Отвечай строго валидным JSON без пояснений и markdown.',
+        },
+        { role: 'user', content: buildAuditPrompt(lead, inspection) },
+      ]);
+      parsed = extractJsonFromText<LlmAuditPayload | null>(raw, null);
+    } catch (err) {
+      console.warn('[LLM audit] fallback to local heuristics:', extractRawErrorMessage(err).slice(0, 180));
+    }
   }
 
-  let websiteScore = clampScore(
-    parsed.websiteScore,
-    verdict === 'no_website' ? 1 : verdict === 'modern_ok' ? 8 : 4
+  let audit: WebsiteAudit = heuristic;
+  let description = lead.description;
+  let finalWebsiteUrl = inspection?.signals.finalUrl || lead.websiteUrl;
+  let telegramHandle = lead.telegramHandle;
+  let telegramUrl = lead.telegramUrl;
+  let socialLinks = Array.from(
+    new Set([...lead.socialLinks, ...(inspection?.extractedSocials ?? [])])
   );
-  let designScore = clampScore(
-    parsed.designScore,
-    verdict === 'no_website' ? 1 : verdict === 'modern_ok' ? 8 : 4
-  );
+  const extraLinks: GroundedLink[] = [];
 
-  // Server-side calibration guardrail backed by real DOM/CSS/typography telemetry
-  if (!hasWebsiteNow && !hasRealWebsite) {
-    verdict = 'no_website';
-    websiteScore = 1;
-    designScore = 1;
-  } else if (inspection?.signals.reachable) {
-    const idx = inspection.signals.modernIndex;
-    const redFlagCount = inspection.signals.redFlags.length;
+  if (parsed) {
+    if (typeof parsed.description === 'string' && parsed.description.trim()) {
+      description = parsed.description.trim();
+    }
+    if (isSafeHttpUrl(parsed.websiteUrl)) {
+      finalWebsiteUrl = parsed.websiteUrl;
+    }
 
-    // Prevent false "hot_outdated" classification on verified modern/premium stacks
-    if (idx >= 8 && redFlagCount === 0) {
-      websiteScore = Math.max(websiteScore, 8);
-      designScore = Math.max(designScore, 7);
+    const hasWebsiteNow =
+      isSafeHttpUrl(finalWebsiteUrl) && !isSocialOrDirectoryOnlyUrl(finalWebsiteUrl);
+    let verdict: AuditVerdict =
+      parsed.verdict === 'modern_ok' ||
+      parsed.verdict === 'no_website' ||
+      parsed.verdict === 'hot_outdated'
+        ? parsed.verdict
+        : heuristic.verdict;
+    let websiteScore = clampScore(parsed.websiteScore, heuristic.websiteScore);
+    let designScore = clampScore(parsed.designScore, heuristic.designScore);
+
+    if (!hasWebsiteNow && !hasRealWebsite) {
+      verdict = 'no_website';
+      websiteScore = 1;
+      designScore = 1;
+    } else if (inspection?.signals.botProtected) {
       verdict = 'modern_ok';
-    } else if (idx >= 7 && redFlagCount === 0 && websiteScore <= 5 && designScore <= 5) {
       websiteScore = Math.max(websiteScore, 7);
       designScore = Math.max(designScore, 7);
-      verdict = 'modern_ok';
-    } else if (redFlagCount >= 2 || idx <= 4) {
-      websiteScore = Math.min(websiteScore, 5);
-      designScore = Math.min(designScore, 5);
+    } else if (inspection?.signals.reachable) {
+      const idx = inspection.signals.modernIndex;
+      const redFlagCount = inspection.signals.redFlags.length;
+      if (idx >= 8 && redFlagCount === 0) {
+        websiteScore = Math.max(websiteScore, 8);
+        designScore = Math.max(designScore, 7);
+        verdict = 'modern_ok';
+      } else if (idx >= 7 && redFlagCount === 0 && websiteScore <= 5 && designScore <= 5) {
+        websiteScore = Math.max(websiteScore, 7);
+        designScore = Math.max(designScore, 7);
+        verdict = 'modern_ok';
+      } else if (redFlagCount >= 2 || idx <= 4) {
+        websiteScore = Math.min(websiteScore, 5);
+        designScore = Math.min(designScore, 5);
+        verdict = 'hot_outdated';
+      }
+    } else if (heuristic.verdict === 'hot_outdated' && inspection) {
       verdict = 'hot_outdated';
     }
-  }
 
-  // Keep verdict and numeric scores consistent
-  if (websiteScore <= 5 || designScore <= 5) {
-    if (verdict !== 'no_website') verdict = 'hot_outdated';
-  } else if (websiteScore >= 7 && designScore >= 7) {
-    verdict = 'modern_ok';
-  } else if (verdict === 'modern_ok' && (websiteScore <= 5 || designScore <= 5)) {
-    verdict = 'hot_outdated';
-  }
+    if (websiteScore <= 5 || designScore <= 5) {
+      if (verdict !== 'no_website') verdict = 'hot_outdated';
+    } else if (websiteScore >= 7 && designScore >= 7) {
+      verdict = 'modern_ok';
+    }
 
-  const defaultVerdictLabel =
-    verdict === 'no_website'
-      ? 'Нет полноценного сайта'
-      : verdict === 'modern_ok'
-        ? websiteScore >= 8 && designScore >= 8
-          ? 'Премиальный современный сайт'
-          : 'Современный рабочий сайт'
-        : designScore <= 4 && websiteScore <= 4
-          ? 'Устаревший сайт и слабый дизайн'
-          : designScore <= 5
-            ? 'Слабый устаревший дизайн'
-            : 'Устаревший сайт';
-
-  // Override misleading verdictLabel if guardrail flipped verdict
-  let verdictLabel = parsed.verdictLabel?.trim() || defaultVerdictLabel;
-  if (verdict === 'modern_ok' && /устарев|слаб/i.test(verdictLabel)) {
-    verdictLabel = defaultVerdictLabel;
-  } else if (verdict === 'hot_outdated' && /премиальн|современ/i.test(verdictLabel)) {
-    verdictLabel = defaultVerdictLabel;
-  }
-
-  const issues = Array.isArray(parsed.issues)
-    ? parsed.issues.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6)
-    : [];
-  const pitchSuggestions = Array.isArray(parsed.pitchSuggestions)
-    ? parsed.pitchSuggestions
-        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-        .slice(0, 6)
-    : [];
-
-  const audit: WebsiteAudit = {
-    verdict,
-    verdictLabel,
-    websiteScore,
-    designScore,
-    issues:
-      issues.length > 0
-        ? issues
-        : verdict === 'no_website'
-          ? ['У компании отсутствует полноценный продающий сайт.']
-          : verdict === 'modern_ok'
-            ? ['Визуальная часть на хорошем уровне — основные точки роста лежат в автоматизации заявок и CRM.']
-            : ['Недостаточно выраженные точки захвата заявок и устаревшая визуальная иерархия.'],
-    pitchSuggestions:
-      pitchSuggestions.length > 0
-        ? pitchSuggestions
+    const defaultVerdictLabel =
+      verdict === 'no_website'
+        ? 'Нет полноценного сайта'
         : verdict === 'modern_ok'
-          ? [
-              'Telegram-бот для мгновенной записи и автоматических напоминаний клиентам',
-              'Интеграция веб-аналитики и личного кабинета клиента поверх существующего сайта',
-            ]
-          : [
-              'Современный адаптивный редизайн с быстрым первым экраном и понятным оффером',
-              'Онлайн-запись или квиз-калькулятор стоимости с мгновенной отправкой заявки в Telegram',
-            ],
-    salesPitch:
-      parsed.salesPitch?.trim() ||
-      (verdict === 'modern_ok'
-        ? `Здравствуйте! Посмотрел сайт «${lead.name}» — у вас сильный и аккуратный ресурс. Могу помочь усилить конверсию и разгрузить администраторов: подключить удобного Telegram-бота для записи и синхронизацию с CRM, чтобы клиенты бронировали визит в пару кликов.`
-        : `Здравствуйте! Посмотрел ваш бизнес «${lead.name}» и текущий сайт — у вас сильная ниша, но сайт визуально устарел и теряет часть заявок с мобильных устройств. Могу собрать современный быстрый сайт с удобной записью и привязкой к Telegram, чтобы вы получали больше клиентов прямо с карт и поиска.`),
-    techSignals: inspection?.signals,
-    scannedAt: new Date().toISOString(),
-  };
+          ? websiteScore >= 8 && designScore >= 8
+            ? 'Премиальный современный сайт'
+            : 'Современный рабочий сайт'
+          : designScore <= 4 && websiteScore <= 4
+            ? 'Устаревший сайт и слабый дизайн'
+            : designScore <= 5
+              ? 'Слабый устаревший дизайн'
+              : 'Устаревший сайт';
 
-  const tg = normalizeTelegram(
-    parsed.telegramUrl ||
-      parsed.telegramHandle ||
+    let verdictLabel =
+      typeof parsed.verdictLabel === 'string' && parsed.verdictLabel.trim()
+        ? parsed.verdictLabel.trim()
+        : defaultVerdictLabel;
+    if (verdict === 'modern_ok' && /устарев|слаб/i.test(verdictLabel)) {
+      verdictLabel = defaultVerdictLabel;
+    } else if (verdict === 'hot_outdated' && /премиальн|современ/i.test(verdictLabel)) {
+      verdictLabel = defaultVerdictLabel;
+    }
+
+    const llmIssues = Array.isArray(parsed.issues)
+      ? parsed.issues.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).slice(0, 6)
+      : [];
+    const llmPitch = Array.isArray(parsed.pitchSuggestions)
+      ? parsed.pitchSuggestions
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .slice(0, 6)
+      : [];
+    const salesPitch =
+      typeof parsed.salesPitch === 'string' && parsed.salesPitch.trim()
+        ? parsed.salesPitch.trim()
+        : heuristic.salesPitch;
+
+    audit = {
+      verdict,
+      verdictLabel,
+      websiteScore,
+      designScore,
+      issues: llmIssues.length > 0 ? llmIssues : heuristic.issues,
+      pitchSuggestions: llmPitch.length > 0 ? llmPitch : heuristic.pitchSuggestions,
+      salesPitch,
+      techSignals: inspection?.signals ?? lead.techSignals,
+      scannedAt: new Date().toISOString(),
+    };
+
+    const parsedSocials = Array.isArray(parsed.socialLinks)
+      ? parsed.socialLinks.filter((u): u is string => isSafeHttpUrl(u))
+      : [];
+    socialLinks = Array.from(
+      new Set([
+        ...lead.socialLinks,
+        ...parsedSocials,
+        ...(inspection?.extractedSocials ?? []),
+      ])
+    );
+
+    const tg = normalizeTelegram(
+      parsed.telegramUrl ||
+        parsed.telegramHandle ||
+        inspection?.extractedTelegram?.telegramUrl ||
+        inspection?.extractedTelegram?.telegramHandle ||
+        lead.telegramUrl ||
+        lead.telegramHandle
+    );
+    telegramHandle = tg.telegramHandle ?? lead.telegramHandle;
+    telegramUrl = tg.telegramUrl ?? lead.telegramUrl;
+  } else {
+    const tg = normalizeTelegram(
       inspection?.extractedTelegram?.telegramUrl ||
-      lead.telegramUrl ||
-      lead.telegramHandle
-  );
-  const parsedSocials = Array.isArray(parsed.socialLinks)
-    ? parsed.socialLinks.filter((u): u is string => isSafeHttpUrl(u))
-    : [];
-  const socialLinks = Array.from(
-    new Set([...lead.socialLinks, ...parsedSocials, ...(inspection?.extractedSocials ?? [])])
-  );
+        inspection?.extractedTelegram?.telegramHandle ||
+        lead.telegramUrl ||
+        lead.telegramHandle
+    );
+    telegramHandle = tg.telegramHandle ?? lead.telegramHandle;
+    telegramUrl = tg.telegramUrl ?? lead.telegramUrl;
+  }
 
-  const mergedSourceLinks = [...lead.sourceLinks];
-  for (const gl of groundingLinks) {
-    if (!mergedSourceLinks.some((s) => s.url === gl.url)) {
-      mergedSourceLinks.push(gl);
+  if (finalWebsiteUrl && isSafeHttpUrl(finalWebsiteUrl) && finalWebsiteUrl !== lead.websiteUrl) {
+    if (!extraLinks.some((l) => l.url === finalWebsiteUrl)) {
+      extraLinks.push({
+        title: 'Сайт компании',
+        url: finalWebsiteUrl,
+        kind: /t\.me|telegram\.me/i.test(finalWebsiteUrl) ? 'telegram' : 'web',
+      });
     }
   }
-  if (tg.telegramUrl && !mergedSourceLinks.some((s) => s.url === tg.telegramUrl)) {
+
+  const mergedSourceLinks = [...lead.sourceLinks];
+  for (const gl of extraLinks) {
+    if (!mergedSourceLinks.some((s) => s.url === gl.url)) mergedSourceLinks.push(gl);
+  }
+  if (telegramUrl && !mergedSourceLinks.some((s) => s.url === telegramUrl)) {
     mergedSourceLinks.unshift({
-      title: `Telegram ${tg.telegramHandle || ''}`.trim(),
-      url: tg.telegramUrl,
+      title: `Telegram ${telegramHandle || ''}`.trim(),
+      url: telegramUrl,
       kind: 'telegram',
     });
   }
 
   return {
     ...lead,
-    description: parsed.description?.trim() || lead.description,
-    websiteUrl: resolvedWebsiteUrl,
-    telegramHandle: tg.telegramHandle ?? lead.telegramHandle,
-    telegramUrl: tg.telegramUrl ?? lead.telegramUrl,
+    description,
+    websiteUrl: finalWebsiteUrl,
+    telegramHandle,
+    telegramUrl,
     socialLinks,
     sourceLinks: mergedSourceLinks,
     techSignals: inspection?.signals ?? lead.techSignals,
@@ -1875,6 +2420,23 @@ function pickNextCityAndNiche(config: AutopilotConfig): {
 let autopilotRunningLock = false;
 let autopilotLockStartedAt = 0;
 
+function leadDedupKey(lead: BusinessLead): string {
+  if (lead.placeId) return `place:${lead.placeId}`;
+  if (lead.origin === 'telegram') {
+    if (lead.telegramHandle) return `tg:${lead.telegramHandle.toLowerCase()}`;
+    if (lead.telegramUrl) return `tgurl:${lead.telegramUrl.toLowerCase()}`;
+    if (isSafeHttpUrl(lead.websiteUrl)) {
+      try {
+        const u = new URL(lead.websiteUrl);
+        return `web:${u.hostname.replace(/^www\./, '').toLowerCase()}`;
+      } catch {
+        // ignore malformed URL
+      }
+    }
+  }
+  return `${lead.origin}:${lead.name.toLowerCase().trim()}`;
+}
+
 async function runAutopilotCycle(
   appBaseUrl: string
 ): Promise<{
@@ -1882,7 +2444,6 @@ async function runAutopilotCycle(
   addedCount: number;
   city: string;
   niche: string;
-  quotaExceeded: boolean;
   error?: string;
   config: AutopilotConfig;
   leads: BusinessLead[];
@@ -1895,7 +2456,6 @@ async function runAutopilotCycle(
       addedCount: 0,
       city: currentConfig.lastCity || '',
       niche: currentConfig.lastNiche || '',
-      quotaExceeded: false,
       config: currentConfig,
       leads: currentLeads,
     };
@@ -1908,26 +2468,17 @@ async function runAutopilotCycle(
   await writeAutopilot(config);
   broadcastEvent('autopilot', config);
 
-  const ai = getGeminiClient();
-  let quotaExceeded = false;
-  let geminiQuotaExceeded = false;
-  let geminiErrorMsg: string | undefined;
   let city = '';
   let niche = '';
   let scannedCount = 0;
 
   try {
     const existing = await readLeads();
-    const existingKeys = new Set(
-      existing.map((l) =>
-        l.placeId ? `place:${l.placeId}` : `${l.origin}:${l.name.toLowerCase().trim()}`
-      )
-    );
+    const existingKeys = new Set(existing.map(leadDedupKey));
 
-    let rawCandidates: BusinessLead[] = [];
     let candidatePairs: CandidateInspectionPair[] = [];
     let skippedModernCount = 0;
-    let placesError: string | undefined;
+    let searchError: string | undefined;
     const triedCities = new Set<string>(config.visitedCities);
     const allowedCountries =
       config.region !== 'world' && config.region !== 'custom'
@@ -1947,50 +2498,22 @@ async function runAutopilotCycle(
         ? `${niche} ${picked.city} ${picked.country}`
         : `${niche} ${picked.city}`;
 
-      const placesResult = await searchPlacesApi(query, 10, {
+      const osmResult = await searchOsmBusinesses(query, 10, {
         discoveredBy: 'autopilot',
         autoPickedCity: city,
         region: config.region,
         regionCode: picked.regionCode,
         allowedCountries,
+        cityHint: picked.city,
+        countryHint: picked.country,
       });
-      if (placesResult.quotaExceeded) {
-        quotaExceeded = true;
-        break;
-      }
-      if (placesResult.error) {
-        placesError = placesResult.error;
+      if (osmResult.error) {
+        searchError = osmResult.error;
       }
 
-      rawCandidates = placesResult.leads;
-      if (
-        rawCandidates.length === 0 &&
-        placesResult.rawCount === 0 &&
-        ai &&
-        !quotaExceeded
-      ) {
-        try {
-          rawCandidates = await searchMapsViaGeminiGrounding(ai, query, {
-            discoveredBy: 'autopilot',
-            autoPickedCity: city,
-            region: config.region,
-            countryHint: picked.country,
-          });
-        } catch (err) {
-          if (isGeminiQuotaError(err)) {
-            geminiQuotaExceeded = true;
-          }
-          geminiErrorMsg = formatGeminiError(err);
-          break;
-        }
-      }
-
-      const newCandidates = rawCandidates.filter((lead) => {
-        const key = lead.placeId
-          ? `place:${lead.placeId}`
-          : `${lead.origin}:${lead.name.toLowerCase().trim()}`;
-        return !existingKeys.has(key);
-      });
+      const newCandidates = osmResult.leads.filter(
+        (lead) => !existingKeys.has(leadDedupKey(lead))
+      );
 
       const basePool =
         config.qualityFilter === 'weak_only'
@@ -2011,42 +2534,22 @@ async function runAutopilotCycle(
     scannedCount = toAudit.length + skippedModernCount;
 
     const auditedLeads: BusinessLead[] = [];
-    let geminiTransientFailed = false;
-    if (ai && toAudit.length > 0 && !geminiQuotaExceeded) {
-      for (let i = 0; i < toAudit.length; i++) {
-        if (i > 0) await sleep(1200);
-        try {
-          const audited = await auditAndEnrichLead(ai, toAudit[i].lead, {
-            preferLite: true,
-            precomputedInspection: toAudit[i].inspection,
-          });
-          auditedLeads.push(audited);
-        } catch (err) {
-          geminiErrorMsg = formatGeminiError(err);
-          if (isGeminiQuotaError(err)) {
-            geminiQuotaExceeded = true;
-            auditedLeads.push(...toAudit.slice(i).map((p) => p.lead));
-            break;
-          }
-          if (isGeminiTransientError(err)) {
-            geminiTransientFailed = true;
-            auditedLeads.push(...toAudit.slice(i).map((p) => p.lead));
-            break;
-          }
-          auditedLeads.push(toAudit[i].lead);
-        }
+    for (const pair of toAudit) {
+      try {
+        const audited = await auditAndEnrichLead(pair.lead, {
+          precomputedInspection: pair.inspection,
+        });
+        auditedLeads.push(audited);
+      } catch (err) {
+        searchError = searchError || extractRawErrorMessage(err);
+        auditedLeads.push(pair.lead);
       }
-    } else {
-      auditedLeads.push(...toAudit.map((p) => p.lead));
     }
 
-    // Never keep non-favorite good/modern sites in the feed; if Gemini succeeded, exclude modern_ok.
-    // If Gemini was temporarily overloaded/quota-limited, keep pre-filtered weak Maps candidates without faking AI audit.
     const qualifiedLeads = auditedLeads.filter((lead) =>
       lead.audit
         ? passesQualityFilter(lead, config.qualityFilter)
-        : (geminiQuotaExceeded || geminiTransientFailed || !ai) &&
-          !isClearlyModernSite(lead.techSignals)
+        : !isClearlyModernSite(lead.techSignals)
     );
 
     if (process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
@@ -2067,32 +2570,17 @@ async function runAutopilotCycle(
     const nowMs = Date.now();
     const intervalMs = Math.max(1, config.intervalMinutes) * 60 * 1000;
     const nextVisited = Array.from(new Set([...config.visitedCities, city])).slice(-60);
-    const shouldPause = quotaExceeded || geminiQuotaExceeded;
-
-    const lastError = quotaExceeded
-      ? 'Достигнута квота Google Maps API. Автопилот приостановлен.'
-      : geminiQuotaExceeded
-        ? `${geminiErrorMsg} Автопилот поставлен на паузу.`
-        : geminiTransientFailed && qualifiedLeads.length > 0
-          ? `Найдено ${qualifiedLeads.length} компаний с признаками слабого сайта, но ИИ-аудит Gemini сейчас перегружен (503) — карточки добавлены в ленту, проверьте их чуть позже.`
-          : geminiErrorMsg || placesError;
-
     config = {
       ...config,
-      enabled: shouldPause ? false : config.enabled,
       isRunning: false,
       visitedCities: nextVisited,
       lastRunAt: new Date(nowMs).toISOString(),
-      nextRunAt: shouldPause
-        ? undefined
-        : config.enabled
-          ? new Date(nowMs + intervalMs).toISOString()
-          : undefined,
+      nextRunAt: config.enabled ? new Date(nowMs + intervalMs).toISOString() : undefined,
       lastCity: city,
       lastNiche: niche,
       lastScannedCount: auditedLeads.length,
       lastAddedCount: qualifiedLeads.length,
-      lastError,
+      lastError: searchError,
     };
 
     await writeAutopilot(config);
@@ -2104,33 +2592,26 @@ async function runAutopilotCycle(
       city,
       niche,
     });
-    if (quotaExceeded) {
-      broadcastEvent('quota_exceeded', { quotaExceeded: true });
-    }
 
     return {
       scannedCount: auditedLeads.length,
       addedCount: qualifiedLeads.length,
       city,
       niche,
-      quotaExceeded,
       error: config.lastError,
       config,
       leads: updatedLeads,
     };
   } catch (err) {
-    const isGemQuota = isGeminiQuotaError(err);
-    const errMsg = formatGeminiError(err);
+    const errMsg = extractRawErrorMessage(err);
     config = {
       ...config,
-      enabled: isGemQuota ? false : config.enabled,
       isRunning: false,
       lastRunAt: new Date().toISOString(),
-      nextRunAt:
-        !isGemQuota && config.enabled
-          ? new Date(Date.now() + Math.max(1, config.intervalMinutes) * 60 * 1000).toISOString()
-          : undefined,
-      lastError: isGemQuota ? `${errMsg} Автопилот поставлен на паузу.` : errMsg,
+      nextRunAt: config.enabled
+        ? new Date(Date.now() + Math.max(1, config.intervalMinutes) * 60 * 1000).toISOString()
+        : undefined,
+      lastError: errMsg,
     };
     await writeAutopilot(config);
     broadcastEvent('autopilot', config);
@@ -2140,7 +2621,6 @@ async function runAutopilotCycle(
       addedCount: 0,
       city,
       niche,
-      quotaExceeded,
       error: config.lastError,
       config,
       leads: currentLeads,
@@ -2189,14 +2669,14 @@ async function startServer(): Promise<void> {
   });
 
   app.get('/api/capabilities', (req, res) => {
+    const llm = getLlmConfig();
     res.json({
-      mapsApiConfigured: Boolean(getMapsApiKey()),
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      llmConfigured: Boolean(llm),
+      llmModel: llm?.model,
       telegramBotConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID),
       appUrl: getBaseAppUrl(req),
     });
   });
-
   app.get('/api/autopilot', async (_req, res) => {
     const config = await readAutopilot();
     res.json({ config });
@@ -2321,10 +2801,15 @@ async function startServer(): Promise<void> {
       }
 
       const source: SearchSource =
-        body.source === 'maps' || body.source === 'telegram' || body.source === 'both'
+        body.source === 'both' || body.source === 'telegram' || body.source === 'osm'
           ? body.source
-          : 'maps';
-      const limit = typeof body.limit === 'number' && Number.isFinite(body.limit) ? body.limit : 6;
+          : body.source === 'maps'
+            ? 'osm'
+            : 'osm';
+      const limit =
+        typeof body.limit === 'number' && Number.isFinite(body.limit)
+          ? Math.min(20, Math.max(1, Math.round(body.limit)))
+          : 6;
       const validFilters: AutopilotQualityFilter[] = ['weak_only', 'weak_or_none', 'all'];
       const qualityFilter: AutopilotQualityFilter = validFilters.includes(
         body.qualityFilter as AutopilotQualityFilter
@@ -2341,77 +2826,45 @@ async function startServer(): Promise<void> {
           : undefined;
       const autoSendTelegram = Boolean(body.autoSendTelegram);
 
-      const ai = getGeminiClient();
-      let quotaExceeded = false;
-      let geminiQuotaHit = false;
       const foundLeads: BusinessLead[] = [];
       const warnings: string[] = [];
 
-      if (source === 'maps' || source === 'both') {
-        const placesResult = await searchPlacesApi(query, limit, {
+      if (source === 'osm' || source === 'both') {
+        const osmResult = await searchOsmBusinesses(query, limit, {
           discoveredBy: 'manual',
           region: searchRegion,
           allowedCountries,
         });
-        if (placesResult.quotaExceeded) {
-          quotaExceeded = true;
-        }
-        if (placesResult.leads.length > 0) {
-          foundLeads.push(...placesResult.leads);
-        } else if (placesResult.rawCount > 0 && allowedCountries) {
+        if (osmResult.leads.length > 0) {
+          foundLeads.push(...osmResult.leads);
+        } else if (osmResult.rawCount > 0 && allowedCountries) {
           warnings.push(
-            'Найденные на картах компании находятся вне выбранного гео-профиля и были отфильтрованы. Укажите город из выбранного региона или переключите профиль на «Весь мир».'
+            'Найденные на карте компании находятся вне выбранного гео-профиля и были отфильтрованы. Укажите город из выбранного региона или переключите профиль на «Весь мир».'
           );
-        } else if (ai && !placesResult.quotaExceeded) {
-          try {
-            const groundedMaps = await searchMapsViaGeminiGrounding(ai, query, {
-              discoveredBy: 'manual',
-              region: searchRegion,
-            });
-            foundLeads.push(...groundedMaps);
-          } catch (err) {
-            if (isGeminiQuotaError(err)) geminiQuotaHit = true;
-            warnings.push(formatGeminiError(err));
-          }
-        } else if (placesResult.error) {
-          warnings.push(placesResult.error);
+        } else if (osmResult.error) {
+          warnings.push(osmResult.error);
         }
       }
 
       if (source === 'telegram' || source === 'both') {
-        if (!ai) {
-          warnings.push('Для поиска по Telegram-чатам и веб-источникам нужен GEMINI_API_KEY в Settings > Secrets.');
-        } else if (!geminiQuotaHit) {
-          try {
-            const tgLeads = await searchTelegramViaGemini(ai, query, limit);
-            foundLeads.push(...tgLeads);
-          } catch (err) {
-            if (isGeminiQuotaError(err)) geminiQuotaHit = true;
-            warnings.push(formatGeminiError(err));
-          }
+        try {
+          const tgResult = await searchTelegramViaWeb(query, limit);
+          foundLeads.push(...tgResult.leads);
+          if (tgResult.warning) warnings.push(tgResult.warning);
+        } catch (err) {
+          warnings.push(`Ошибка поиска по Telegram / вебу: ${extractRawErrorMessage(err)}`);
         }
       }
 
-      if (foundLeads.length === 0 && geminiQuotaHit) {
-        res.status(429).json({
-          error: warnings[0] || formatGeminiError(new Error('429 RESOURCE_EXHAUSTED')),
-          geminiQuotaExceeded: true,
-        });
-        return;
-      }
-
+      // When searching "everywhere", avoid stacking Telegram/web leads on top of OSM leads
+      // if OSM already produced full results — keep the best mix, but still include any
+      // Telegram channels discovered.
       const existing = await readLeads();
-      const existingKeys = new Set(
-        existing.map((l) =>
-          l.placeId ? `place:${l.placeId}` : `${l.origin}:${l.name.toLowerCase().trim()}`
-        )
-      );
+      const existingKeys = new Set(existing.map(leadDedupKey));
 
       const freshCandidates: BusinessLead[] = [];
       for (const lead of foundLeads) {
-        const key = lead.placeId
-          ? `place:${lead.placeId}`
-          : `${lead.origin}:${lead.name.toLowerCase().trim()}`;
+        const key = leadDedupKey(lead);
         if (!existingKeys.has(key)) {
           existingKeys.add(key);
           freshCandidates.push(lead);
@@ -2424,42 +2877,22 @@ async function startServer(): Promise<void> {
           : freshCandidates;
 
       const pre = await preInspectCandidates(baseCandidates, qualityFilter);
-      const toScan = pre.selected.slice(0, 3);
+      const toScan = pre.selected.slice(0, Math.min(limit, 8));
 
       const scannedLeads: BusinessLead[] = [];
-      let geminiTransientHit = false;
-      if (ai && toScan.length > 0 && !geminiQuotaHit) {
-        for (let i = 0; i < toScan.length; i++) {
-          if (i > 0) await sleep(1100);
-          try {
-            const audited = await auditAndEnrichLead(ai, toScan[i].lead, {
-              precomputedInspection: toScan[i].inspection,
-            });
-            scannedLeads.push(audited);
-          } catch (err) {
-            const msg = formatGeminiError(err);
-            if (!warnings.includes(msg)) warnings.push(msg);
-            if (isGeminiQuotaError(err) || isGeminiTransientError(err)) {
-              if (isGeminiQuotaError(err)) geminiQuotaHit = true;
-              else geminiTransientHit = true;
-              // Keep remaining un-audited non-modern leads from Maps so user can still open them and scan individually
-              scannedLeads.push(...toScan.slice(i).map((p) => p.lead));
-              break;
-            }
-            scannedLeads.push(toScan[i].lead);
-          }
+      for (const pair of toScan) {
+        try {
+          const audited = await auditAndEnrichLead(pair.lead, {
+            precomputedInspection: pair.inspection,
+          });
+          scannedLeads.push(audited);
+        } catch (err) {
+          warnings.push(`Не удалось выполнить аудит: ${extractRawErrorMessage(err)}`);
+          scannedLeads.push(pair.lead);
         }
-      } else {
-        scannedLeads.push(...toScan.map((p) => p.lead));
       }
 
-      const geminiUnavailable = geminiQuotaHit || geminiTransientHit || !ai;
-      // Keep weak/outdated leads; if Gemini was unavailable, keep pre-filtered non-modern Maps leads instead of returning 0 results
-      const qualified = scannedLeads.filter((lead) =>
-        lead.audit
-          ? passesQualityFilter(lead, qualityFilter)
-          : geminiUnavailable && !isClearlyModernSite(lead.techSignals)
-      );
+      const qualified = scannedLeads.filter((lead) => passesQualityFilter(lead, qualityFilter));
 
       if (autoSendTelegram && process.env.TELEGRAM_BOT_TOKEN && process.env.TELEGRAM_CHAT_ID) {
         const baseUrl = getBaseAppUrl(req);
@@ -2481,16 +2914,10 @@ async function startServer(): Promise<void> {
       if (
         (toScan.length > 0 || pre.skippedModernCount > 0) &&
         qualified.length === 0 &&
-        qualityFilter !== 'all' &&
-        !geminiQuotaHit &&
-        !geminiTransientHit
+        qualityFilter !== 'all'
       ) {
         warnings.push(
           `Проверено ${toScan.length + pre.skippedModernCount} компаний, но у всех найдены хорошие современные сайты — в ленту они не добавлялись. Попробуйте другой город или нишу.`
-        );
-      } else if (geminiUnavailable && qualified.length > 0) {
-        warnings.push(
-          `Найдено ${qualified.length} компаний из Google Карт (современные сайты отсеяны по техсигналам), но ИИ-аудит Gemini сейчас временно перегружен — откройте карточку чуть позже для генерации оффера.`
         );
       }
 
@@ -2499,14 +2926,11 @@ async function startServer(): Promise<void> {
         addedCount: qualified.length,
         newLeads: qualified,
         leads: updatedLeads,
-        quotaExceeded,
-        geminiQuotaExceeded: geminiQuotaHit,
         warnings,
       });
     } catch (err) {
-      res.status(getGeminiErrorStatus(err)).json({
-        error: formatGeminiError(err),
-        geminiQuotaExceeded: isGeminiQuotaError(err),
+      res.status(500).json({
+        error: extractRawErrorMessage(err),
       });
     }
   });
@@ -2514,14 +2938,6 @@ async function startServer(): Promise<void> {
   app.post('/api/businesses/:id/audit', async (req, res) => {
     try {
       const { id } = req.params;
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: 'Не настроен GEMINI_API_KEY. Добавьте его в Settings > Secrets.',
-        });
-        return;
-      }
-
       const leads = await readLeads();
       const index = leads.findIndex((item) => item.id === id);
       if (index === -1) {
@@ -2529,7 +2945,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const audited = await auditAndEnrichLead(ai, leads[index]);
+      const audited = await auditAndEnrichLead(leads[index]);
       const removedFromFeed =
         audited.audit?.verdict === 'modern_ok' && !Boolean(audited.isFavorite);
       const nextLeads = removedFromFeed
@@ -2541,9 +2957,8 @@ async function startServer(): Promise<void> {
 
       res.json({ lead: audited, removedFromFeed });
     } catch (err) {
-      res.status(getGeminiErrorStatus(err)).json({
-        error: formatGeminiError(err),
-        geminiQuotaExceeded: isGeminiQuotaError(err),
+      res.status(500).json({
+        error: extractRawErrorMessage(err),
       });
     }
   });
@@ -2552,14 +2967,6 @@ async function startServer(): Promise<void> {
   app.post('/api/businesses/:id/enrich', async (req, res) => {
     try {
       const { id } = req.params;
-      const ai = getGeminiClient();
-      if (!ai) {
-        res.status(503).json({
-          error: 'Не настроен GEMINI_API_KEY. Добавьте его в Settings > Secrets.',
-        });
-        return;
-      }
-
       const leads = await readLeads();
       const index = leads.findIndex((item) => item.id === id);
       if (index === -1) {
@@ -2567,7 +2974,7 @@ async function startServer(): Promise<void> {
         return;
       }
 
-      const audited = await auditAndEnrichLead(ai, leads[index]);
+      const audited = await auditAndEnrichLead(leads[index]);
       const removedFromFeed =
         audited.audit?.verdict === 'modern_ok' && !Boolean(audited.isFavorite);
       const nextLeads = removedFromFeed
@@ -2579,9 +2986,8 @@ async function startServer(): Promise<void> {
 
       res.json({ lead: audited, removedFromFeed });
     } catch (err) {
-      res.status(getGeminiErrorStatus(err)).json({
-        error: formatGeminiError(err),
-        geminiQuotaExceeded: isGeminiQuotaError(err),
+      res.status(500).json({
+        error: extractRawErrorMessage(err),
       });
     }
   });
@@ -2691,7 +3097,7 @@ async function startServer(): Promise<void> {
   if (IS_PROD) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
-    app.get('/{*splat}', (_req, res) => {
+    app.get(/^\/(?!api\/).*/, (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {

@@ -1,12 +1,6 @@
-import { useEffect, useState } from 'react';
-import {
-  AdvancedMarker,
-  InfoWindow,
-  Map as GoogleMap,
-  Pin,
-  useAdvancedMarkerRef,
-  useMap,
-} from '@vis.gl/react-google-maps';
+import { useEffect, useMemo, useRef } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
 import type { BusinessLead } from '../types.ts';
 
 interface BusinessMapProps {
@@ -17,130 +11,81 @@ interface BusinessMapProps {
   heightClass?: string;
 }
 
-function MapBoundsController({
-  markers,
-  selectedId,
-}: {
-  markers: Array<{ id: string; lat: number; lng: number }>;
-  selectedId?: string | null;
-}) {
-  const map = useMap();
+type MappableLead = BusinessLead & { lat: number; lng: number };
 
-  useEffect(() => {
-    if (!map || markers.length === 0) return;
+const OSM_TILES_URL = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+const OSM_ATTRIBUTION =
+  '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a> contributors';
 
-    if (selectedId) {
-      const target = markers.find((m) => m.id === selectedId);
-      if (target) {
-        map.panTo({ lat: target.lat, lng: target.lng });
-        const currentZoom = map.getZoom() ?? 12;
-        if (currentZoom < 14) {
-          map.setZoom(14);
-        }
-        return;
-      }
-    }
-
-    if (markers.length === 1) {
-      map.setCenter({ lat: markers[0].lat, lng: markers[0].lng });
-      map.setZoom(14);
-      return;
-    }
-
-    const g = (
-      window as unknown as {
-        google?: {
-          maps?: {
-            LatLngBounds: new () => {
-              extend: (latLng: { lat: number; lng: number }) => void;
-            };
-          };
-        };
-      }
-    ).google;
-    if (!g?.maps?.LatLngBounds) return;
-
-    const bounds = new g.maps.LatLngBounds();
-    for (const m of markers) {
-      bounds.extend({ lat: m.lat, lng: m.lng });
-    }
-    map.fitBounds(bounds as unknown as Parameters<typeof map.fitBounds>[0], 48);
-  }, [map, markers, selectedId]);
-
-  return null;
+function createPinIcon(selected: boolean): L.DivIcon {
+  const size = selected ? 36 : 28;
+  const fill = selected ? '#1D4ED8' : '#0F172A';
+  const stroke = selected ? '#BFDBFE' : '#FFFFFF';
+  return L.divIcon({
+    className: 'leadradar-map-pin',
+    html:
+      `<div style="width:${size}px;height:${size}px;line-height:1;">` +
+      `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">` +
+      `<path d="M12 22s7-6.1 7-12a7 7 0 1 0-14 0c0 5.9 7 12 7 12Z" fill="${fill}" stroke="${stroke}" stroke-width="2"/>` +
+      `<circle cx="12" cy="10" r="2.6" fill="#FFFFFF"/>` +
+      `</svg></div>`,
+    iconSize: [size, size],
+    iconAnchor: [size / 2, size],
+    popupAnchor: [0, -size + 4],
+  });
 }
 
-function LeadMarker({
-  lead,
-  isSelected,
-  onSelect,
-  onOpen,
-}: {
-  lead: BusinessLead;
-  isSelected: boolean;
-  onSelect?: (id: string) => void;
-  onOpen?: (id: string) => void;
-}) {
-  const [markerRef, marker] = useAdvancedMarkerRef();
-  const [open, setOpen] = useState(false);
+function buildPopupContent(
+  lead: BusinessLead,
+  onOpen?: (id: string) => void
+): HTMLElement {
+  const root = document.createElement('div');
+  root.style.minWidth = '170px';
+  root.style.maxWidth = '240px';
+  root.style.fontFamily = 'inherit';
 
-  useEffect(() => {
-    if (isSelected) {
-      setOpen(true);
-    }
-  }, [isSelected]);
+  const title = document.createElement('p');
+  title.textContent = lead.name;
+  title.style.cssText =
+    'margin:0;font-weight:600;font-size:13px;line-height:1.3;color:#0f172a;';
+  root.appendChild(title);
 
-  if (typeof lead.lat !== 'number' || typeof lead.lng !== 'number') {
-    return null;
+  const category = document.createElement('p');
+  category.textContent = lead.category;
+  category.style.cssText = 'margin:2px 0 0;font-size:11px;color:#64748b;';
+  root.appendChild(category);
+
+  if (lead.address) {
+    const address = document.createElement('p');
+    address.textContent = lead.address;
+    address.style.cssText =
+      'margin:4px 0 0;font-size:11px;line-height:1.35;color:#475569;';
+    root.appendChild(address);
   }
 
-  return (
-    <>
-      <AdvancedMarker
-        ref={markerRef}
-        position={{ lat: lead.lat, lng: lead.lng }}
-        title={lead.name}
-        onClick={() => {
-          setOpen(true);
-          onSelect?.(lead.id);
-        }}
-      >
-        <Pin
-          background={isSelected ? '#1D4ED8' : '#0F172A'}
-          borderColor={isSelected ? '#1E3A8A' : '#334155'}
-          glyphColor="#FFFFFF"
-          scale={isSelected ? 1.15 : 1}
-        />
-      </AdvancedMarker>
-      {open && marker && (
-        <InfoWindow
-          anchor={marker}
-          maxWidth={260}
-          onCloseClick={() => setOpen(false)}
-        >
-          <div className="p-1 text-slate-900">
-            <p className="font-semibold text-sm leading-snug">{lead.name}</p>
-            <p className="text-xs text-slate-500 mt-0.5">{lead.category}</p>
-            {lead.address && (
-              <p className="text-xs text-slate-600 mt-1 line-clamp-2">{lead.address}</p>
-            )}
-            {lead.telegramHandle && (
-              <p className="text-xs font-mono text-sky-700 mt-1">{lead.telegramHandle}</p>
-            )}
-            {onOpen && (
-              <button
-                type="button"
-                onClick={() => onOpen(lead.id)}
-                className="mt-2 inline-flex items-center text-xs font-medium text-blue-700 hover:text-blue-800 underline cursor-pointer"
-              >
-                Открыть карточку
-              </button>
-            )}
-          </div>
-        </InfoWindow>
-      )}
-    </>
-  );
+  if (lead.telegramHandle) {
+    const tg = document.createElement('p');
+    tg.textContent = lead.telegramHandle;
+    tg.style.cssText =
+      'margin:4px 0 0;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#0369a1;';
+    root.appendChild(tg);
+  }
+
+  if (onOpen) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = 'Открыть карточку';
+    button.style.cssText =
+      'margin-top:8px;padding:0;border:none;background:none;color:#1d4ed8;font-size:12px;font-weight:500;text-decoration:underline;cursor:pointer;';
+    button.addEventListener('click', (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      onOpen(lead.id);
+    });
+    root.appendChild(button);
+  }
+
+  return root;
 }
 
 export function BusinessMap({
@@ -150,40 +95,165 @@ export function BusinessMap({
   onOpenLead,
   heightClass = 'h-[460px]',
 }: BusinessMapProps) {
-  const mappable = leads.filter(
-    (l): l is BusinessLead & { lat: number; lng: number } =>
-      typeof l.lat === 'number' && typeof l.lng === 'number'
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const markersRef = useRef<Map<string, L.Marker>>(new Map());
+  const callbacksRef = useRef({ onSelectLead, onOpenLead, selectedId });
+
+  useEffect(() => {
+    callbacksRef.current = { onSelectLead, onOpenLead, selectedId };
+  }, [onSelectLead, onOpenLead, selectedId]);
+
+  const mappable = useMemo(
+    () =>
+      leads.filter(
+        (l): l is MappableLead =>
+          typeof l.lat === 'number' &&
+          typeof l.lng === 'number' &&
+          Number.isFinite(l.lat) &&
+          Number.isFinite(l.lng)
+      ),
+    [leads]
   );
 
-  const defaultCenter =
-    mappable.length > 0
-      ? { lat: mappable[0].lat, lng: mappable[0].lng }
-      : { lat: 55.7558, lng: 37.6173 };
+  const mappableRef = useRef<MappableLead[]>(mappable);
+  mappableRef.current = mappable;
+
+  const markersKey = mappable
+    .map(
+      (l) =>
+        `${l.id}|${l.name}|${l.category}|${l.address ?? ''}|${l.telegramHandle ?? ''}|${l.lat}|${l.lng}`
+    )
+    .join('~');
+
+  // Initialize Leaflet map once per mount
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const map = L.map(container, {
+      zoomControl: true,
+      scrollWheelZoom: true,
+      worldCopyJump: true,
+    }).setView([55.7558, 37.6173], 4);
+
+    L.tileLayer(OSM_TILES_URL, {
+      maxZoom: 19,
+      attribution: OSM_ATTRIBUTION,
+    }).addTo(map);
+
+    map.on('click', () => {
+      // Clicking empty map area clears nothing, just closes popups (Leaflet default)
+    });
+
+    mapRef.current = map;
+    markersRef.current = new Map();
+
+    return () => {
+      map.remove();
+      mapRef.current = null;
+      markersRef.current = new Map();
+    };
+  }, []);
+
+  // Sync markers with current leads
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const currentLeads = mappableRef.current;
+    const markers = markersRef.current;
+    const activeIds = new Set(currentLeads.map((l) => l.id));
+
+    for (const [id, marker] of markers.entries()) {
+      if (!activeIds.has(id)) {
+        marker.remove();
+        markers.delete(id);
+      }
+    }
+
+    for (const lead of currentLeads) {
+      const existing = markers.get(lead.id);
+      if (existing) {
+        existing.setLatLng([lead.lat, lead.lng]);
+        existing.options.title = lead.name;
+        const popup = existing.getPopup();
+        if (popup) {
+          existing.setPopupContent(buildPopupContent(lead, callbacksRef.current.onOpenLead));
+        } else {
+          existing.bindPopup(buildPopupContent(lead, callbacksRef.current.onOpenLead));
+        }
+        continue;
+      }
+
+      const marker = L.marker([lead.lat, lead.lng], {
+        icon: createPinIcon(callbacksRef.current.selectedId === lead.id),
+        title: lead.name,
+        keyboard: true,
+      });
+      marker.bindPopup(buildPopupContent(lead, callbacksRef.current.onOpenLead));
+      marker.on('click', () => {
+        callbacksRef.current.onSelectLead?.(lead.id);
+      });
+      marker.addTo(map);
+      markers.set(lead.id, marker);
+    }
+  }, [markersKey]);
+
+  // Update selected styling, viewport and popup
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const currentLeads = mappableRef.current;
+    const markers = markersRef.current;
+
+    for (const lead of currentLeads) {
+      const marker = markers.get(lead.id);
+      if (!marker) continue;
+      const isSelected = selectedId === lead.id;
+      marker.setIcon(createPinIcon(isSelected));
+      marker.setZIndexOffset(isSelected ? 1000 : 0);
+    }
+
+    if (currentLeads.length === 0) return;
+
+    if (selectedId) {
+      const target = currentLeads.find((l) => l.id === selectedId);
+      if (target) {
+        map.panTo([target.lat, target.lng]);
+        if (map.getZoom() < 14) {
+          map.setZoom(14);
+        }
+        const marker = markers.get(target.id);
+        if (marker && !marker.isPopupOpen()) {
+          marker.openPopup();
+        }
+        return;
+      }
+    }
+
+    if (currentLeads.length === 1) {
+      map.setView([currentLeads[0].lat, currentLeads[0].lng], 14);
+      return;
+    }
+
+    const bounds = L.latLngBounds(
+      currentLeads.map((l) => [l.lat, l.lng] as [number, number])
+    );
+    map.fitBounds(bounds, { padding: [32, 32], maxZoom: 15 });
+  }, [markersKey, selectedId]);
 
   return (
-    <div className={`w-full ${heightClass} rounded-xl overflow-hidden border border-slate-200 bg-slate-100`}>
-      <GoogleMap
-        mapId="DEMO_MAP_ID"
-        defaultCenter={defaultCenter}
-        defaultZoom={mappable.length === 1 ? 14 : 11}
-        gestureHandling="greedy"
-        internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-        style={{ width: '100%', height: '100%' }}
-      >
-        <MapBoundsController
-          markers={mappable.map((m) => ({ id: m.id, lat: m.lat, lng: m.lng }))}
-          selectedId={selectedId}
-        />
-        {mappable.map((lead) => (
-          <LeadMarker
-            key={lead.id}
-            lead={lead}
-            isSelected={selectedId === lead.id}
-            onSelect={onSelectLead}
-            onOpen={onOpenLead}
-          />
-        ))}
-      </GoogleMap>
+    <div
+      className={`w-full ${heightClass} rounded-xl overflow-hidden border border-slate-200 bg-slate-100 relative z-0 isolate`}
+    >
+      <div
+        ref={containerRef}
+        className="w-full h-full"
+        role="region"
+        aria-label="Карта бизнесов на OpenStreetMap"
+      />
     </div>
   );
 }

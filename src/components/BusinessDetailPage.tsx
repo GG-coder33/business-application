@@ -18,7 +18,6 @@ import type { BusinessLead, SystemCapabilities } from '../types.ts';
 interface BusinessDetailPageProps {
   lead: BusinessLead;
   capabilities: SystemCapabilities;
-  mapsAvailable: boolean;
   onBack: () => void;
   onAudit: (id: string) => Promise<{ ok: boolean; error?: string; removedFromFeed?: boolean }>;
   onToggleFavorite: (id: string) => Promise<void>;
@@ -42,7 +41,6 @@ function safeHref(url?: string): string | undefined {
 export function BusinessDetailPage({
   lead,
   capabilities,
-  mapsAvailable,
   onBack,
   onAudit,
   onToggleFavorite,
@@ -58,8 +56,13 @@ export function BusinessDetailPage({
 
   const safeTgUrl = safeHref(lead.telegramUrl);
   const safeWebUrl = safeHref(lead.websiteUrl);
-  const safeMapsUrl = safeHref(lead.googleMapsUrl);
+  const fallbackOsmUrl =
+    typeof lead.lat === 'number' && typeof lead.lng === 'number'
+      ? `https://www.openstreetmap.org/?mlat=${lead.lat}&mlon=${lead.lng}#map=16/${lead.lat}/${lead.lng}`
+      : undefined;
+  const safeMapsUrl = safeHref(lead.mapUrl) || fallbackOsmUrl;
   const pageUrl = `${window.location.origin}/business/${lead.id}`;
+  const sourceLinks = Array.isArray(lead.sourceLinks) ? lead.sourceLinks : [];
   const audit = lead.audit;
 
   const techSignals = audit?.techSignals ?? lead.techSignals;
@@ -131,7 +134,7 @@ export function BusinessDetailPage({
           </button>
           <div className="flex items-center gap-2 text-xs text-slate-500 min-w-0">
             <span className="truncate">
-              {lead.autoPickedCity || (lead.origin === 'maps' ? 'Google Карты' : 'Telegram-чат')}
+              {lead.autoPickedCity || (lead.origin === 'telegram' ? 'Telegram / Веб' : 'OpenStreetMap')}
             </span>
             <span aria-hidden="true">/</span>
             <span className="text-slate-900 font-medium truncate">{lead.name}</span>
@@ -206,7 +209,7 @@ export function BusinessDetailPage({
                   </>
                 )}
                 <span aria-hidden="true">·</span>
-                <span>Источник: {lead.origin === 'maps' ? 'Google Карты' : 'Telegram / Веб'}</span>
+                <span>Источник: {lead.origin === 'telegram' ? 'Telegram / Веб' : 'OpenStreetMap'}</span>
                 {typeof lead.rating === 'number' && (
                   <>
                     <span aria-hidden="true">·</span>
@@ -322,7 +325,7 @@ export function BusinessDetailPage({
                 </div>
                 {techSignals.botProtected ? (
                   <p className="text-xs text-slate-600">
-                    Прямой HTML-парсинг ограничен защитой от ботов (Cloudflare / WAF) — оценка проведена через поиск и внешний контекст.
+                    Прямой HTML-парсинг ограничен защитой от ботов (Cloudflare / WAF) — оценка выставлена по базовым признакам, проверьте сайт вручную.
                   </p>
                 ) : (
                   <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -426,13 +429,13 @@ export function BusinessDetailPage({
           </section>
 
           {/* Verified Sources */}
-          {lead.sourceLinks.length > 0 && (
+          {sourceLinks.length > 0 && (
             <section className="bg-white border border-slate-200 rounded-xl p-6">
               <h2 className="font-display text-sm font-semibold text-slate-900 mb-3">
                 Проверенные ссылки и источники
               </h2>
               <ul className="divide-y divide-slate-100">
-                {lead.sourceLinks.map((src, idx) => {
+                {sourceLinks.map((src, idx) => {
                   const href = safeHref(src.url);
                   if (!href) return null;
                   return (
@@ -498,7 +501,7 @@ export function BusinessDetailPage({
             ) : (
               <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
                 <p className="text-xs text-slate-600">
-                  Прямой Telegram-аккаунт не найден на их сайте или картах. Вы можете связаться по
+                  Прямой Telegram-аккаунт не найден на их сайте или в OpenStreetMap. Вы можете связаться по
                   телефону или через форму на сайте, либо перепроверить поиск.
                 </p>
               </div>
@@ -529,7 +532,7 @@ export function BusinessDetailPage({
                 >
                   <span className="inline-flex items-center gap-2 truncate">
                     <MapPin className="w-4 h-4 text-slate-500 shrink-0" aria-hidden="true" />
-                    <span className="truncate">Открыть в Google Картах</span>
+                    <span className="truncate">Открыть на OpenStreetMap</span>
                   </span>
                   <ExternalLink className="w-3.5 h-3.5 text-slate-400 shrink-0" aria-hidden="true" />
                 </a>
@@ -579,7 +582,7 @@ export function BusinessDetailPage({
             </div>
           </section>
 
-          {mapsAvailable && typeof lead.lat === 'number' && typeof lead.lng === 'number' && (
+          {typeof lead.lat === 'number' && typeof lead.lng === 'number' && (
             <section className="space-y-2">
               <BusinessMap leads={[lead]} selectedId={lead.id} heightClass="h-[280px]" />
             </section>

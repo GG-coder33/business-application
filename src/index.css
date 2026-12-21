@@ -1,9 +1,9 @@
 @import "tailwindcss";
 
 @theme {
-  --font-display: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-display: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
 }
 
 @layer base {
@@ -19,6 +19,26 @@
   .tabular-nums {
     font-variant-numeric: tabular-nums;
   }
+}
+
+/* Leaflet defaults adjustments to match the app UI */
+.leaflet-container {
+  font-family: var(--font-sans);
+  background: #f1f5f9;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 0.625rem;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.16);
+}
+
+.leaflet-popup-content {
+  margin: 12px 14px;
+}
+
+.leadradar-map-pin {
+  background: transparent;
+  border: none;
 }
 
 @media (prefers-reduced-motion: reduce) {

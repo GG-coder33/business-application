@@ -1,24 +1,11 @@
-{
-  "enabled": true,
+﻿{
+  "enabled": false,
   "intervalMinutes": 5,
   "region": "world",
   "customCities": "",
-  "niches": "кофейни, автосервисы, стоматологии, барбершопы, дизайн-студии",
+  "niches": "стоматологии, автосервисы, юридические услуги, ремонт квартир, салоны красоты",
   "qualityFilter": "weak_only",
   "autoEnrich": true,
-  "visitedCities": [
-    "Лиссабон",
-    "Стамбул",
-    "Белград",
-    "Душанбе",
-    "Лондон"
-  ],
-  "isRunning": false,
-  "nextRunAt": "2026-11-23T16:26:15.050Z",
-  "lastRunAt": "2026-11-23T16:21:15.050Z",
-  "lastCity": "Лондон",
-  "lastNiche": "автосервисы",
-  "lastAddedCount": 2,
-  "lastScannedCount": 2,
-  "lastError": "Найдено 2 компаний с признаками слабого сайта, но ИИ-аудит Gemini сейчас перегружен (503) — карточки добавлены в ленту, проверьте их чуть позже."
+  "visitedCities": [],
+  "isRunning": false
 }

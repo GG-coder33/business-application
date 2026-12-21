@@ -26,7 +26,6 @@ interface InboxPageProps {
   leads: BusinessLead[];
   autopilot: AutopilotConfig;
   capabilities: SystemCapabilities;
-  mapsAvailable: boolean;
   isSearching: boolean;
   isRefreshingFeed: boolean;
   filterTab: FilterTab;
@@ -58,10 +57,10 @@ interface InboxPageProps {
 }
 
 const PRESET_QUERIES: Array<{ label: string; query: string; source: SearchSource }> = [
-  { label: 'Стоматологии · Москва', query: 'стоматология Москва', source: 'maps' },
-  { label: 'Автосервисы · Алматы', query: 'автосервис детейлинг Алматы', source: 'maps' },
-  { label: 'Юристы · Варшава', query: 'юридические услуги Варшава', source: 'maps' },
-  { label: 'Ремонт квартир · Тбилиси', query: 'ремонт квартир дизайн интерьера Тбилиси', source: 'maps' },
+  { label: 'Стоматологии · Москва', query: 'стоматология Москва', source: 'osm' },
+  { label: 'Автосервисы · Алматы', query: 'автосервис детейлинг Алматы', source: 'osm' },
+  { label: 'Юристы · Варшава', query: 'юридические услуги Варшава', source: 'osm' },
+  { label: 'Ремонт квартир · Тбилиси', query: 'ремонт квартир дизайн интерьера Тбилиси', source: 'osm' },
 ];
 
 type FilterTab = 'all' | 'favorites' | 'weak' | 'autopilot' | 'with_tg';
@@ -146,7 +145,6 @@ export function InboxPage({
   leads,
   autopilot,
   capabilities,
-  mapsAvailable,
   isSearching,
   isRefreshingFeed,
   filterTab,
@@ -166,7 +164,7 @@ export function InboxPage({
 }: InboxPageProps) {
   const [controlMode, setControlMode] = useState<ControlMode>('autopilot');
   const [query, setQuery] = useState('');
-  const [source, setSource] = useState<SearchSource>('maps');
+  const [source, setSource] = useState<SearchSource>('osm');
   const [manualFilter, setManualFilter] = useState<AutopilotQualityFilter>('weak_only');
   const [autoSendTelegram, setAutoSendTelegram] = useState(false);
   const [onlyActiveRegion, setOnlyActiveRegion] = useState(true);
@@ -300,7 +298,7 @@ export function InboxPage({
               Лента лидов со слабыми сайтами и дизайном
             </h1>
             <p className="text-sm text-slate-600 mt-1 max-w-2xl">
-              ИИ ищет бизнесы в разных городах на Google Картах, сканирует их сайт и дизайн и
+              Автопилот ищет бизнесы в разных городах на OpenStreetMap, проверяет их сайт и дизайн и
               присылает сюда клиентов, которым можно предложить новый сайт и доработки.
             </p>
           </div>
@@ -315,7 +313,7 @@ export function InboxPage({
                   : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Автопилот ИИ
+              Автопилот
             </button>
             <button
               type="button"
@@ -372,9 +370,9 @@ export function InboxPage({
               >
                 {(
                   [
-                    { id: 'maps', label: 'Google Карты' },
+                    { id: 'osm', label: 'OpenStreetMap' },
                     { id: 'both', label: 'Везде' },
-                    { id: 'telegram', label: 'Telegram' },
+                    { id: 'telegram', label: 'Telegram / Веб' },
                   ] as const
                 ).map((opt) => (
                   <button
@@ -481,7 +479,7 @@ export function InboxPage({
                 { id: 'weak', label: `Слабый сайт/дизайн (${weakCount})` },
                 {
                   id: 'autopilot',
-                  label: `От ИИ (${regionScopedLeads.filter((l) => l.discoveredBy === 'autopilot').length})`,
+                  label: `От автопилота (${regionScopedLeads.filter((l) => l.discoveredBy === 'autopilot').length})`,
                 },
                 { id: 'with_tg', label: 'Есть Telegram' },
               ] as const
@@ -538,7 +536,7 @@ export function InboxPage({
             </span>
           </button>
 
-          {mapsAvailable && mappableLeads.length > 0 && (
+          {mappableLeads.length > 0 && (
             <button
               type="button"
               onClick={() => setShowMap((v) => !v)}
@@ -588,7 +586,7 @@ export function InboxPage({
             </p>
             <p className="text-sm text-slate-500 mt-1 max-w-md mx-auto">
               {leads.length === 0
-                ? 'Нажмите «Включить автопилот ИИ» или «Найти и просканировать сейчас» — ИИ выберет город на Картах, проверит сайты и дизайн компаний и пришлёт сюда только подходящих клиентов.'
+                ? 'Нажмите «Включить автопилот» или «Найти и просканировать сейчас» — автопилот выберет город в OpenStreetMap, проверит сайты и дизайн компаний и пришлёт сюда только подходящих клиентов.'
                 : filterTab === 'favorites'
                   ? 'Нажмите на иконку сердечка рядом с любым бизнесом — сайт сохранится здесь и не пропадёт даже после обновления ленты.'
                   : autopilot.region !== 'world' && onlyActiveRegion && regionScopedLeads.length === 0
@@ -618,13 +616,13 @@ export function InboxPage({
       ) : (
         <div
           className={`grid grid-cols-1 gap-6 ${
-            mapsAvailable && showMap && mappableLeads.length > 0 ? 'lg:grid-cols-12' : ''
+            showMap && mappableLeads.length > 0 ? 'lg:grid-cols-12' : ''
           }`}
         >
           {/* Incoming Business Links Stream */}
           <div
             className={
-              mapsAvailable && showMap && mappableLeads.length > 0
+              showMap && mappableLeads.length > 0
                 ? 'lg:col-span-7'
                 : 'col-span-1'
             }
@@ -706,7 +704,7 @@ export function InboxPage({
                             ) : null}
                             {lead.discoveredBy === 'autopilot' && (
                               <>
-                                <span className="text-blue-700 font-medium">Прислал ИИ</span>
+                                <span className="text-blue-700 font-medium">Прислал автопилот</span>
                                 <span aria-hidden="true">·</span>
                               </>
                             )}
@@ -838,8 +836,8 @@ export function InboxPage({
             </div>
           </div>
 
-          {/* Interactive Google Map Pane */}
-          {mapsAvailable && showMap && mappableLeads.length > 0 && (
+          {/* Interactive OpenStreetMap Pane */}
+          {showMap && mappableLeads.length > 0 && (
             <div className="lg:col-span-5">
               <div className="lg:sticky lg:top-6 space-y-2">
                 <BusinessMap
@@ -850,7 +848,7 @@ export function InboxPage({
                   heightClass="h-[460px]"
                 />
                 <p className="text-xs text-slate-500">
-                  Нажмите на маркер на карте, чтобы просмотреть бизнес или открыть разбор его сайта.
+                  Нажмите на маркер на карте OpenStreetMap, чтобы просмотреть бизнес или открыть разбор его сайта.
                 </p>
               </div>
             </div>

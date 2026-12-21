@@ -1,6 +1,6 @@
-export type SearchSource = 'maps' | 'telegram' | 'both';
+export type SearchSource = 'osm' | 'telegram' | 'both';
 
-export type LeadOrigin = 'maps' | 'telegram';
+export type LeadOrigin = 'osm' | 'telegram';
 
 export type AutopilotRegion = 'world' | 'cis' | 'europe' | 'americas' | 'custom';
 
@@ -37,7 +37,7 @@ export interface WebsiteAudit {
 export interface GroundedLink {
   title: string;
   url: string;
-  kind: 'maps' | 'web' | 'telegram';
+  kind: 'osm' | 'web' | 'telegram';
 }
 
 export interface BusinessLead {
@@ -60,7 +60,7 @@ export interface BusinessLead {
   businessStatus?: string;
   phone?: string;
   websiteUrl?: string;
-  googleMapsUrl?: string;
+  mapUrl?: string;
   telegramHandle?: string;
   telegramUrl?: string;
   telegramSourceChat?: string;
@@ -97,8 +97,8 @@ export interface AutopilotConfig {
 }
 
 export interface SystemCapabilities {
-  mapsApiConfigured: boolean;
-  geminiConfigured: boolean;
+  llmConfigured: boolean;
+  llmModel?: string;
   telegramBotConfigured: boolean;
   appUrl: string;
 }

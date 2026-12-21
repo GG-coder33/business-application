@@ -197,19 +197,20 @@ export function AutopilotPanel({
       {region !== 'world' && (
         <p className="text-xs text-blue-800 bg-blue-50/70 border border-blue-200/80 rounded-lg px-3 py-2">
           {region === 'cis'
-            ? 'Профиль Google Карт: строго страны СНГ — Казахстан, Россия, Армения, Таджикистан, Узбекистан, Беларусь, Кыргызстан, Азербайджан, Молдова.'
+            ? 'Профиль OpenStreetMap: страны СНГ — Казахстан, Россия, Армения, Таджикистан, Узбекистан, Беларусь, Кыргызстан, Азербайджан, Молдова.'
             : region === 'europe'
-              ? 'Профиль Google Карт: строго города стран Европы.'
+              ? 'Профиль OpenStreetMap: города стран Европы.'
               : region === 'americas'
-                ? 'Профиль Google Карт: строго США, Канада и страны Америки.'
-                : 'Профиль Google Карт: только указанные вами города.'}
+                ? 'Профиль OpenStreetMap: США, Канада и страны Америки.'
+                : 'Профиль OpenStreetMap: только указанные вами города.'}
         </p>
       )}
 
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
         <p className="text-xs text-slate-500">
-          ИИ-агент сканирует сайт и дизайн каждой компании, отсеивает современные сайты и присылает
-          сюда только тех, кому можно продать новый сайт с готовыми идеями доработок.
+          Автопилот ищет компании в OpenStreetMap, проверяет их сайт и дизайн (локальные эвристики и
+          ИИ-аудит, если он подключён), отсеивает современные сайты и присылает сюда только тех, кому
+          можно продать новый сайт с готовыми идеями доработок.
         </p>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
@@ -222,7 +223,7 @@ export function AutopilotPanel({
             {config.isRunning ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-700" aria-hidden="true" />
-                <span>ИИ сканирует сайты...</span>
+                <span>Сканируем сайты...</span>
               </>
             ) : (
               <>
@@ -250,7 +251,7 @@ export function AutopilotPanel({
             ) : (
               <>
                 <Play className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Включить автопилот ИИ</span>
+                <span>Включить автопилот</span>
               </>
             )}
           </button>
@@ -272,7 +273,7 @@ export function AutopilotPanel({
           <>
             <span aria-hidden="true">·</span>
             <span className="text-blue-700 font-medium">
-              Идёт поиск на Картах и аудит сайтов/дизайна...
+              Идёт поиск в OpenStreetMap и аудит сайтов/дизайна...
             </span>
           </>
         )}
